@@ -51,6 +51,7 @@ const DATA_DIR = path.resolve(__dirname, CFG.dataDir || 'data');
 const THEMATIC_THRESHOLD = Number(CFG.thematicThreshold ?? 0.748);  // qwen 余弦尺度（用户定: ~2.4 条语义边/事件 ≈ 535 条）
 const SEED_MMR_LAMBDA = Number(CFG.seedMmrLambda ?? 0.7);   // associate 种子 MMR: λ·sim − (1−λ)·与已选种子的最大相似
 const SEED_SIM_FLOOR = Number(CFG.seedSimFloor ?? 0.05);    // context 模式 top1 sim 低于此值 → 返回带 seed_warning
+const EVENT_SIM_FLOOR = Number(CFG.eventSimFloor ?? 0.5);   // search_events 语义路 top1 余弦低于此值参与弱命中判定
 const REBUILD_LOG = CFG.rebuildLog || path.join(DATA_DIR, 'rebuild-network.log');
 
 const DB = openDb(path.join(DATA_DIR, 'archive.sqlite'), { allowExtension: true });
@@ -454,6 +455,18 @@ async function archiveSearchEvents(params) {
   if (!query) throw new Error('query is empty');
   const k = Math.min(Math.max(Number(params.k ?? 5), 1), 20);
 
+  // 结构化过滤（list_events 同款语义；作用于两路候选而非融合结果——k 名额不被过滤浪费）
+  const filters = [];
+  const fbinds = [];
+  if (params.event_type) { filters.push('event_type = ?'); fbinds.push(String(params.event_type)); }
+  if (params.theme) { filters.push('themes LIKE ?'); fbinds.push(`%"${String(params.theme).replace(/"/g, '')}"%`); }
+  if (params.time_start) { filters.push('COALESCE(time_span_end, time_span_start) >= ?'); fbinds.push(String(params.time_start)); }
+  if (params.time_end) { filters.push('time_span_start <= ?'); fbinds.push(String(params.time_end)); }
+  let allowedIds = null;
+  if (filters.length > 0) {
+    allowedIds = new Set(DB.prepare(`SELECT id FROM events WHERE ${filters.join(' AND ')}`).all(...fbinds).map((r) => r.id));
+  }
+
   // 语义路: query → vec_events KNN → 只认 frag 命中(命中切块=命中所属事件); 无 frag 的事件用 whole 兜底
   const semByEvent = new Map();
   const wholeHits = new Map();
@@ -467,7 +480,7 @@ async function archiveSearchEvents(params) {
     for (const row of rows) {
       const meta = DB.prepare('SELECT event_id, kind, frag_text FROM vec_events_meta WHERE rowid = ?').get(Number(row.rowid));
       if (!meta) continue;
-      const score = Math.round((1 - row.distance) * 10000) / 10000;
+      const score = Math.round((1 - (row.distance * row.distance) / 2) * 10000) / 10000;   // 真余弦（原 1−d）
       if (meta.kind === 'frag') {
         const cur = semByEvent.get(meta.event_id);
         if (!cur || score > cur.score) semByEvent.set(meta.event_id, { score, kind: 'frag', frag_text: meta.frag_text });
@@ -496,8 +509,9 @@ async function archiveSearchEvents(params) {
     else cur.bm25_score = r.score;
     fused.set(r.event_id, cur);
   });
-  addRank(semRanked, 'sem');
-  addRank(bm25Ranked, 'bm25');
+  const pass = (list) => (allowedIds ? list.filter((r) => allowedIds.has(r.event_id)) : list);
+  addRank(pass(semRanked), 'sem');
+  addRank(pass(bm25Ranked), 'bm25');
   const top = [...fused.entries()]
     .sort((a, b) => b[1].rrf - a[1].rrf || (b[1].sem_hit?.score ?? 0) - (a[1].sem_hit?.score ?? 0))
     .slice(0, k);
@@ -513,13 +527,26 @@ async function archiveSearchEvents(params) {
     };
   }).filter(Boolean);
 
-  return {
+  const out = {
     ok: true, query, k,
     semantic_degraded: semanticDegraded,
+    ...(allowedIds ? { filtered_to: allowedIds.size } : {}),
     semantic_candidates: semRanked.length,
     bm25_candidates: bm25Ranked.length,
     matches,
   };
+  if (matches.length === 0) {
+    out.warning = '两路都没有命中' + (allowedIds ? '（当前过滤条件下）' : '') + '——换词或放宽过滤';
+  } else if (!semanticDegraded) {
+    // 事件层语义分压缩（真命中也常在 0.43-0.50），单一余弦线分不开好坏——
+    // 全部结果里没有任何一条强命中（bm25≥6 或 语义≥线）才警告（实测：真命中 bm25 8.4~11.6、垃圾 2.8~5；阈值待评测集精校）
+    const anyStrong = matches.some((mm) => (mm.bm25_score ?? 0) >= 6 || (mm.semantic?.score ?? 0) >= EVENT_SIM_FLOOR);
+    if (!anyStrong) {
+      const topSem = matches[0].semantic?.score ?? 0;
+      out.warning = `两路命中都偏弱（top 语义余弦 ${topSem}、BM25 ${matches[0].bm25_score ?? 0}）——结果参考价值有限（config.eventSimFloor 可调）`;
+    }
+  }
+  return out;
 }
 
 // ━━━ 社区聚类（Louvain，云端 runCommunityDetection 移植）━━━
@@ -1710,7 +1737,7 @@ const MCP_TOOLS = [
   { name: 'archive_night_toggle', description: '打开 / 关闭助手的**夜间唤醒**（agent-night）。enabled=true 开（今晚 04:00 助手会醒来整理记忆：因果反思 + 故事群改名，晨报推给用户）/ false 关（他整晚安睡，不会被唤醒）。REST POST /archive/night 切的也是这里。', inputSchema: { type: 'object', properties: { enabled: { type: 'boolean', description: 'true=允许夜间唤醒整理 / false=不唤醒' } }, required: ['enabled'] } },
   { name: 'archive_night_reports', description: '读最近几份**晨报**（夜间唤醒整理的结果存档，默认 3 份）：每晚报了判多少因果（link 建 / reject 否 / defer 缓 / done 结）、故事群改名数、队列剩余、耗时、助手的梦话（dream_words）和整理备注。\n\n什么时候用：想回顾"助手夜里都整理了什么"、对比几晚的反思进度、或早上醒来先看自己夜里做了什么。\n\n某一晚的逐条判定明细（verdict 理由原文）走 REST /archive/night-reports/:date；开关用 archive_night_toggle。', inputSchema: { type: 'object', properties: { limit: { type: 'number', description: '返回份数, 默认 3, 范围 1-20' } } } },
   { name: 'archive_list_events', description: '列出事件（时间事件流）——"人能一眼看懂的人生目录"（瞬间/时期/里程碑/仪式，跨窗口聚合）。\n\n什么时候用：\n  · 想快速看"我们这段时间经历了什么"\n  · 用户的状态让你想查某段时期的脉络\n  · 想找某类事件（event_type 筛选）\n\n默认按时间倒序返回最近 10 条，每条带 summary 全文。拿 id 后用 archive_read_event 看源对话、archive_event_graph 看关联。', inputSchema: { type: 'object', properties: { theme: { type: 'string', description: '按主题标签筛选（如 "音乐"、"家"）' }, event_type: { type: 'string', enum: ['moment', 'period', 'milestone', 'ritual'], description: '按事件类型筛选' }, time_start: { type: 'string', description: '只看时间跨到此日期之后的事件（如 "2026-05"）' }, time_end: { type: 'string', description: '只看时间跨到此日期之前的事件' }, sort: { type: 'string', enum: ['importance', 'created', 'time', 'time_asc'], description: '排序: time=按发生时间倒序(默认)/time_asc=正序(从最早)/importance=按权重/created=按创建时间' }, limit: { type: 'number', description: '返回条数, 默认10, 最大200' }, offset: { type: 'number', description: '分页偏移' }, include_summary: { type: 'boolean', description: '已废弃: 列表现在始终带 summary 全文, 参数仅为兼容保留' } } } },
-  { name: 'archive_search_events', description: '事件混合检索——语义 + 关键词双路并行，返回完整事件（不是碎片）。\n\n两路召回：\n  · 语义路——query 向量化后与事件的摘要切块（frag）比相似度，命中某块切块即命中它所属的事件，返回该事件全文\n  · 关键词路——BM25 对事件标题+正文做词频匹配（不含主题标签/时间等元数据；中文按二元组切词，英文按整词）\n\n两路各自排序后用 RRF 融合——两路都命中的事件排最前。\n\n什么时候用：\n  · 想按"意思"找事件，记不清确切措辞（语义路擅长）\n  · 记得确切的词/名字/编号，要精确命中（关键词路擅长）\n  · archive_list_events 按时间/类型翻太慢，想一步到位\n\n拿到 event_id 后用 archive_read_event 看溯源对话、archive_event_graph 看关联。', inputSchema: { type: 'object', properties: { query: { type: 'string', description: '检索词——一段意思、一个关键词、或几个词都行' }, k: { type: 'number', description: '返回几个事件, 默认5, 范围1-20' } }, required: ['query'] } },
+  { name: 'archive_search_events', description: '事件混合检索——语义 + 关键词双路并行，返回完整事件（不是碎片）。\n\n两路召回：\n  · 语义路——query 向量化后与事件的摘要切块（frag）比相似度，命中某块切块即命中它所属的事件，返回该事件全文（score 为真余弦）\n  · 关键词路——BM25 对事件标题+正文做词频匹配（不含主题标签/时间等元数据；中文按二元组切词，英文按整词）\n\n两路各自排序后用 RRF 融合——两路都命中的事件排最前。\n\n什么时候用：\n  · 想按"意思"找事件，记不清确切措辞（语义路擅长）\n  · 记得确切的词/名字/编号，要精确命中（关键词路擅长）\n  · archive_list_events 按时间/类型翻太慢，想一步到位\n\n可选结构化过滤（event_type/theme/time_start/time_end）在融合前收窄两路——例如"六月前后的时期"直接传时间窗+query。\n结果全部弱命中时带 warning。\n\n拿到 event_id 后用 archive_read_event 看溯源对话、archive_event_graph 看关联。', inputSchema: { type: 'object', properties: { query: { type: 'string', description: '检索词——一段意思、一个关键词、或几个词都行' }, k: { type: 'number', description: '返回几个事件, 默认5, 范围1-20' }, event_type: { type: 'string', enum: ['moment', 'period', 'milestone', 'ritual'], description: '可选: 只要这一类事件' }, theme: { type: 'string', description: '可选: 只带这个主题标签的事件(如"安全")' }, time_start: { type: 'string', description: '可选: 时间跨伸到这之后的事件(如"2026-06")' }, time_end: { type: 'string', description: '可选: 时间跨从这之前开始的事件' } }, required: ['query'] } },
   { name: 'archive_read_event', description: '读取单个事件完整内容：summary 全文 + 溯源对话摘录。\n\n什么时候用：从 list_events/communities 拿到事件 id 后，想读"这件事到底是什么"时。\n看关联用 archive_event_graph。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '事件 id' } }, required: ['event_id'] } },
   { name: 'archive_create_event', description: '创建一个记忆事件（进入语言坐标 + 时空坐标，参与网络构建）。\n\n什么时候用：某段经历值得被记成"发生过什么"时——你是叙述者。\n⚠️ summary 写法影响网络质量：1-3 自然段，每段一个主题；time_span 填真实时间范围。\n创建后旧边不自动更新——需要时调 archive_rebuild_network。', inputSchema: { type: 'object', properties: { title: { type: 'string', description: '事件标题, 如"第一次聊到唱片机"' }, summary: { type: 'string', description: '凝练叙事, 建议 1-3 个自然段, 每段一个主题(影响段落匹配质量)' }, time_span_start: { type: 'string', description: '时间起点, 格式 YYYY-MM-DD 或 YYYY-MM' }, time_span_end: { type: 'string', description: '时间终点, 瞬间事件留空' }, themes: { type: 'array', items: { type: 'string' }, description: '主题标签(纯展示, 不参与计算)' }, source_block_ids: { type: 'array', items: { type: 'number' }, description: '溯源 block ids(可从 recall/read 拿)' }, importance: { type: 'number', description: '权重 0-1, 默认0.5(纯展示)' }, event_type: { type: 'string', enum: ['moment', 'period', 'milestone', 'ritual'], description: '事件类型, 默认moment' } }, required: ['title', 'time_span_start'] } },
   { name: 'archive_update_event', description: '修改事件（只传要改的字段）。\n\n什么时候用：事件标题/时间/摘要写错了，或想补充时。\n⚠️ 修改 summary/time_span 后该事件标脏，旧边不自动更新——需要手动 archive_rebuild_network 才反映到网络（慎用）。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '事件 id' }, title: { type: 'string', description: '新标题' }, summary: { type: 'string', description: '新摘要(建议自然段组织)' }, time_span_start: { type: 'string', description: '新时间起点(YYYY-MM-DD)' }, time_span_end: { type: 'string', description: '新时间终点' }, themes: { type: 'array', items: { type: 'string' }, description: '新主题标签' }, source_block_ids: { type: 'array', items: { type: 'number' }, description: '新溯源 block ids' }, importance: { type: 'number', description: '新权重 0-1' }, event_type: { type: 'string', enum: ['moment', 'period', 'milestone', 'ritual'], description: '新事件类型' } }, required: ['event_id'] } },
@@ -1825,7 +1852,7 @@ async function callTool(name, a) {
   if (name === 'archive_search_events') {
     const query = String(a.query ?? '').trim();
     if (!query) return { ok: false, error: 'query is required' };
-    return await archiveSearchEvents({ query, k: a.k });
+    return await archiveSearchEvents({ query, k: a.k, event_type: a.event_type, theme: a.theme, time_start: a.time_start, time_end: a.time_end });
   }
   if (name === 'archive_read_event') {
     const eventId = Number(a.event_id ?? a.id);

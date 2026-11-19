@@ -6,5 +6,6 @@
   "embedPort": 3013,
   "thematicThreshold": 0.748,
   "seedMmrLambda": 0.7,
-  "seedSimFloor": 0.05
+  "seedSimFloor": 0.05,
+  "eventSimFloor": 0.5
 }
