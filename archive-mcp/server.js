@@ -50,7 +50,12 @@ const PORT = Number(process.env.PORT || CFG.port || 3012);
 const DATA_DIR = path.resolve(__dirname, CFG.dataDir || 'data');
 const THEMATIC_THRESHOLD = Number(CFG.thematicThreshold ?? 0.748);  // qwen 余弦尺度（用户定: ~2.4 条语义边/事件 ≈ 535 条）
 const SEED_MMR_LAMBDA = Number(CFG.seedMmrLambda ?? 0.7);   // associate 种子 MMR: λ·sim − (1−λ)·与已选种子的最大相似
-const SEED_SIM_FLOOR = Number(CFG.seedSimFloor ?? 0.05);    // context 模式 top1 sim 低于此值 → 返回带 seed_warning
+// 2026-11-29 P1 尺标统一：associate 种子 sim 统一为真余弦 1−d²/2（与 pairSim 点积同尺）；
+// 兼容 config.json 旧 1−d 尺度配置（如 0.05 对应 d=0.95 → 真余弦 1−0.95²/2 = 0.5488）
+const _rawSeedFloor = Number(CFG.seedSimFloor ?? 0.55);
+const SEED_SIM_FLOOR = _rawSeedFloor < 0.25
+  ? Math.round((1 - (1 - _rawSeedFloor) * (1 - _rawSeedFloor) / 2) * 10000) / 10000
+  : _rawSeedFloor;
 const EVENT_SIM_FLOOR = Number(CFG.eventSimFloor ?? 0.5);   // search_events 语义路 top1 余弦低于此值参与弱命中判定
 const REBUILD_LOG = CFG.rebuildLog || path.join(DATA_DIR, 'rebuild-network.log');
 
@@ -669,6 +674,9 @@ async function rebuildEventNetwork(onProgress) {
     };
     emitEmbed();
     if (batchTexts.length > 0) {
+      // 2026-11-29 P1 修复：事件 summary 修改缩短后旧的高序号 frag 向量不会自动消失；
+      // 在该脏事件首次拿到新向量写库时，先 deleteEventVectors 清空该事件的旧向量区间，防幽灵段落被检索命中
+      const clearedEvents = new Set();
       for (let i = 0; i < batchTexts.length; i += EMBED_BATCH) {
         const texts = batchTexts.slice(i, i + EMBED_BATCH);
         const specs = batchSpecs.slice(i, i + EMBED_BATCH);
@@ -678,9 +686,11 @@ async function rebuildEventNetwork(onProgress) {
           DB.exec('BEGIN');
           for (let j = 0; j < specs.length; j++) {
             const s = specs[j];
+            const evId = Math.floor(s.id / EVENT_ROWID_SCALE);
+            if (!clearedEvents.has(evId)) { deleteEventVectors(evId); clearedEvents.add(evId); }
             const isWhole = s.frag_idx === null;
             vecPut('vec_events', s.id, vecs[j]);
-            insMeta.run(BigInt(s.id), Math.floor(s.id / EVENT_ROWID_SCALE), isWhole ? 'whole' : 'frag',
+            insMeta.run(BigInt(s.id), evId, isWhole ? 'whole' : 'frag',
               isWhole ? null : s.frag_idx, s.frag_text ?? null);
           }
           DB.exec('COMMIT');
@@ -693,16 +703,17 @@ async function rebuildEventNetwork(onProgress) {
           rebuildLog(`embed 批量失败 @${i}: ${e.message} → 逐条重试`);
           for (let j = 0; j < specs.length; j++) {
             const s = specs[j];
+            const evId = Math.floor(s.id / EVENT_ROWID_SCALE);
             try {
               const vecs = await embedTexts([s.text]);
+              if (!clearedEvents.has(evId)) { deleteEventVectors(evId); clearedEvents.add(evId); }
               const isWhole = s.id % EVENT_ROWID_SCALE === 0;
               vecPut('vec_events', s.id, vecs[0]);
               DB.prepare('INSERT OR REPLACE INTO vec_events_meta (rowid, event_id, kind, frag_idx, frag_text) VALUES (?, ?, ?, ?, ?)')
-                .run(BigInt(s.id), Math.floor(s.id / EVENT_ROWID_SCALE), isWhole ? 'whole' : 'frag',
+                .run(BigInt(s.id), evId, isWhole ? 'whole' : 'frag',
                   isWhole ? null : (s.id % EVENT_ROWID_SCALE) - 1, s.frag_text ?? null);
               embedded++;
             } catch (e2) {
-              const evId = Math.floor(s.id / EVENT_ROWID_SCALE);
               if (!embedFailures.includes(evId)) { embedFailures.push(evId); embedFailedNow++; }
               rebuildLog(`embed 单条失败 event=${evId}: ${e2.message}`);
             }
@@ -1177,7 +1188,7 @@ async function archiveAssociate(params) {
     for (const row of rows) {
       const meta = DB.prepare('SELECT event_id FROM vec_events_meta WHERE rowid = ?').get(Number(row.rowid));
       if (!meta) continue;
-      const score = 1 - row.distance;
+      const score = 1 - (row.distance * row.distance) / 2;   // 261129 P1 尺标统一：真余弦（与 MMR pairSim 点积同尺）
       if (!scored.has(meta.event_id) || score > scored.get(meta.event_id)) scored.set(meta.event_id, score);
     }
     // MMR 多样性选种: 纯 top-4 会让种子挤在同一天/同一故事群, PPR 起点偏置; 确定性代码, 无 LLM
@@ -2565,7 +2576,7 @@ async function handleRest(ctx) {
           if (!Number.isInteger(mid) || mid <= 0 || mid === probeId) continue;
           if (seen.has(mid)) continue;
           seen.add(mid);
-          best.push({ event_id: mid, score: Math.round((1 - row.distance) * 10000) / 10000, kind: matchKindOf(rid) });
+          best.push({ event_id: mid, score: Math.round((1 - (row.distance * row.distance) / 2) * 10000) / 10000, kind: matchKindOf(rid) });
         }
       } catch { /* 单条失败不阻塞 */ }
     }
