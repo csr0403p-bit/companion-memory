@@ -726,13 +726,10 @@ async function rebuildEventNetwork(onProgress) {
     // 标干净(成功的事件)
     for (const ev of dirty) if (!embedFailures.includes(ev.id)) dbMarkEventClean(ev.id);
 
-    // 2. 全量重算边(备份手动边)
+    // 2. 全量重算边(备份手动边；2026-11-29 P2：先在内存中算完 overlap + thematic，最后单事务替换 event_edges，消除 2500 次独立 fsync 与空图脏读窗口)
     const manualEdges = DB.prepare(`SELECT event_a, event_b, edge_type, detail, confidence FROM event_edges WHERE detail LIKE '%manual%'`).all();
-    DB.prepare('DELETE FROM event_edges').run();
-    const insEdge = DB.prepare(`INSERT OR IGNORE INTO event_edges (event_a, event_b, edge_type, detail, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?)`);
-    for (const me of manualEdges) insEdge.run(me.event_a, me.event_b, me.edge_type, me.detail, me.confidence, ts());
 
-    let overlap = 0;
+    const overlapEdges = [];
     const seen = new Set();
     // 2a. 时间重叠
     emit({ phase: 'edges', step: 'overlap' });
@@ -744,14 +741,15 @@ async function rebuildEventNetwork(onProgress) {
         const bEnd = b.time_span_end ?? b.time_span_start;
         if (!a.time_span_start || !b.time_span_start) continue;
         if (a.time_span_start <= bEnd && b.time_span_start <= aEnd) {
-          const key = `${Math.min(a.id, b.id)}:${Math.max(a.id, b.id)}:overlap`;
+          const ea = Math.min(a.id, b.id), eb = Math.max(a.id, b.id);
+          const key = `${ea}:${eb}:overlap`;
           if (seen.has(key)) continue;
           seen.add(key);
-          insEdge.run(Math.min(a.id, b.id), Math.max(a.id, b.id), 'overlap', null, 1.0, ts());
-          overlap++;
+          overlapEdges.push([ea, eb]);
         }
       }
     }
+    const overlap = overlapEdges.length;
     rebuildLog(`edges: overlap=${overlap}`);
 
     // 2b. 语义邻居: 内存暴力余弦(qwen 归一化向量, dot=cos)。向量直接从 vec_events 读回
@@ -783,7 +781,7 @@ async function rebuildEventNetwork(onProgress) {
     const scores = [...bestMatch.values()].map((m) => m.score).sort((a, b) => a - b);
     const pct = (p) => scores.length > 0 ? scores[Math.min(scores.length - 1, Math.floor(scores.length * p))] : 0;
     rebuildLog(`thematic 分数分布: pairs=${scores.length} p50=${pct(0.5).toFixed(4)} p75=${pct(0.75).toFixed(4)} p90=${pct(0.9).toFixed(4)} p95=${pct(0.95).toFixed(4)} p99=${pct(0.99).toFixed(4)} max=${(scores[scores.length - 1] ?? 0).toFixed(4)}`);
-    let thematic = 0;
+    const thematicEdges = [];
     const aliveIds = new Set(all.map((e) => e.id));
     for (const [key, m] of bestMatch) {
       if (m.score < THEMATIC_THRESHOLD) continue;
@@ -792,14 +790,28 @@ async function rebuildEventNetwork(onProgress) {
       const edgeKey = `${key}:thematic`;
       if (seen.has(edgeKey)) continue;
       seen.add(edgeKey);
-      insEdge.run(a, b, 'thematic', JSON.stringify({
+      thematicEdges.push([a, b, JSON.stringify({
         semantic_score: Math.round(m.score * 10000) / 10000,
         match_kind: m.kind,
         ...(m.fragText ? { frag_text: m.fragText.slice(0, 120) } : {}),
-      }), 0.7, ts());
-      thematic++;
+      })]);
     }
+    const thematic = thematicEdges.length;
     rebuildLog(`edges: thematic=${thematic} (threshold ${THEMATIC_THRESHOLD})`);
+
+    const nowEdgeTs = ts();
+    const insEdge = DB.prepare(`INSERT OR IGNORE INTO event_edges (event_a, event_b, edge_type, detail, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?)`);
+    DB.exec('BEGIN IMMEDIATE');
+    try {
+      DB.prepare('DELETE FROM event_edges').run();
+      for (const me of manualEdges) insEdge.run(me.event_a, me.event_b, me.edge_type, me.detail, me.confidence, nowEdgeTs);
+      for (const [ea, eb] of overlapEdges) insEdge.run(ea, eb, 'overlap', null, 1.0, nowEdgeTs);
+      for (const [a, b, detail] of thematicEdges) insEdge.run(a, b, 'thematic', detail, 0.7, nowEdgeTs);
+      DB.exec('COMMIT');
+    } catch (e) {
+      DB.exec('ROLLBACK');
+      throw e;
+    }
 
     // 成功 → 删备份表
     DB.exec('DROP TABLE IF EXISTS event_edges_backup');
@@ -1336,7 +1348,7 @@ function remoteCausalCandidates(params) {
   for (const rv of reviews) {
     if (rv.verdict === 'done') doneIds.add(rv.event_id);
     const deferActive = rv.verdict === 'defer' && rv.defer_until && Date.parse(rv.defer_until) > nowT;
-    if (deferActive) activeDefer.add(rv.event_id);
+    if (deferActive && rv.candidate_id == null) activeDefer.add(rv.event_id);
     if (rv.candidate_id != null) {
       const pk = Math.min(rv.event_id, rv.candidate_id) + ':' + Math.max(rv.event_id, rv.candidate_id);
       if (rv.verdict === 'link' || rv.verdict === 'reject' || deferActive) judgedPairs.add(pk);
@@ -1450,6 +1462,7 @@ function createManualLink(body) {
   const b = Number(body.event_b);
   const type = String(body.edge_type ?? '');
   if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0 || a === b) return { error: '需要两个不同的正整数 event id', status: 400 };
+  if (!dbGetEvent(a) || !dbGetEvent(b)) return { error: 'event not found', status: 404 };
   if (type !== 'causal' && type !== 'overlap' && type !== 'thematic') return { error: 'edge_type 必须是 causal(因果关联) / overlap / thematic', status: 400 };
   if (type === 'causal' && !String(body.reason ?? '').trim()) return { error: 'causal 边必须带 reason(因果理由)——反思后的连接要有为什么', status: 400 };
   const dirRaw = String(body.direction ?? '');
@@ -1712,6 +1725,7 @@ function applyOneVerdict(item, fallbackDecidedBy) {
     return { ok: false, error: 'link/reject 需要 candidate_id' };
   }
   if (verdict === 'link' && candidateId === eventId) return { ok: false, error: '不能和自己连因果边' };
+  if (verdict === 'link' && (!dbGetEvent(eventId) || !dbGetEvent(candidateId))) return { ok: false, error: 'event not found' };
   const decidedBy = String(item.decided_by ?? fallbackDecidedBy ?? 'ai').trim() || 'ai';
   const reason = String(item.reason ?? '');
   const dirRaw = String(item.direction ?? '');
@@ -2100,7 +2114,7 @@ async function callTool(name, a) {
       const deferUntil = new Map();
       for (const rv of reviews) {
         if (rv.verdict === 'done') doneIds.add(rv.event_id);
-        if (rv.verdict === 'defer' && rv.defer_until) deferUntil.set(rv.event_id, rv.defer_until);
+        if (rv.verdict === 'defer' && rv.defer_until && rv.candidate_id == null) deferUntil.set(rv.event_id, rv.defer_until);
       }
       const nowMsNow = Date.now();
       const missingIn = [];    // 无因: 没有 causal 边指向它
