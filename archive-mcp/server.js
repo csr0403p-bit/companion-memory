@@ -84,6 +84,16 @@ CREATE TABLE IF NOT EXISTS causal_reviews (
   id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL, candidate_id INTEGER,
   verdict TEXT NOT NULL, reason TEXT, decided_by TEXT, decided_at TEXT NOT NULL, defer_until TEXT
 );
+CREATE TABLE IF NOT EXISTS causal_review_state (
+  review_key TEXT PRIMARY KEY,
+  event_id INTEGER NOT NULL,
+  candidate_id INTEGER,
+  verdict TEXT NOT NULL,
+  reason TEXT,
+  decided_by TEXT,
+  decided_at TEXT NOT NULL,
+  defer_until TEXT
+);
 CREATE TABLE IF NOT EXISTS profile (
   title TEXT PRIMARY KEY, content TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -135,6 +145,43 @@ CREATE TABLE IF NOT EXISTS night_reports (
     console.log(`migrate: profile.id 已补齐(1..${pfRows.length} 建档顺序)`);
   }
 })();
+// 2026-12-02：causal_reviews 保留完整历史；causal_review_state 保存每个事件/pair 的当前结论。
+// 启动时按历史 id 顺序全量回放重建（pair 级新判定会清除对应事件级陈旧状态）。
+function causalReviewKey(eventId, candidateId) {
+  if (candidateId == null) return `event:${eventId}`;
+  const a = Math.min(Number(eventId), Number(candidateId));
+  const b = Math.max(Number(eventId), Number(candidateId));
+  return `pair:${a}:${b}`;
+}
+(function migrateCausalReviewState() {
+  const rows = DB.prepare('SELECT event_id, candidate_id, verdict, reason, decided_by, decided_at, defer_until FROM causal_reviews ORDER BY id ASC').all();
+  if (rows.length === 0) return;
+  const delEventState = DB.prepare('DELETE FROM causal_review_state WHERE review_key = ?');
+  const upsert = DB.prepare(`
+    INSERT INTO causal_review_state
+      (review_key, event_id, candidate_id, verdict, reason, decided_by, decided_at, defer_until)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(review_key) DO UPDATE SET
+      event_id=excluded.event_id, candidate_id=excluded.candidate_id,
+      verdict=excluded.verdict, reason=excluded.reason,
+      decided_by=excluded.decided_by, decided_at=excluded.decided_at,
+      defer_until=excluded.defer_until
+  `);
+  DB.exec('BEGIN');
+  try {
+    DB.exec('DELETE FROM causal_review_state');
+    for (const r of rows) {
+      if (r.candidate_id != null) delEventState.run(`event:${r.event_id}`);
+      upsert.run(causalReviewKey(r.event_id, r.candidate_id), r.event_id, r.candidate_id,
+        r.verdict, r.reason, r.decided_by, r.decided_at, r.defer_until);
+    }
+    DB.exec('COMMIT');
+  } catch (e) {
+    DB.exec('ROLLBACK');
+    throw e;
+  }
+})();
+
 
 // ━━━ 向量表（sqlite-vec）━━━
 let vecReady = false;
@@ -1311,7 +1358,8 @@ const REMOTE_GAP_MAX = 90;   // 上限: 再远就超出这套记忆的因果视�
 function remoteCausalCandidates(params) {
   const gapMin = clampInt(params.gap_min, REMOTE_GAP_MIN, 1, 365);
   const gapMax = Math.max(clampInt(params.gap_max, REMOTE_GAP_MAX, 2, 3650), gapMin + 1);
-  const evRows = DB.prepare('SELECT id, title, summary, time_span_start, time_span_end, importance, event_type FROM events').all();
+  const g = loadProbeGraph();
+  const evRows = [...g.evs.values()];
   const evTitleById = new Map(evRows.map((e) => [e.id, e.title]));
   const { commOf, commName } = dbEventCommunityMap();
 
@@ -1325,26 +1373,14 @@ function remoteCausalCandidates(params) {
       deg.set(a, (deg.get(a) || 0) + 1);
     }
   }
-  // 结构位: 社区内按度数排名(1 = 群内最连通)——桥两端 usually 是这些人
-  const byComm = new Map();
-  for (const e of evRows) {
-    const c = commOf.get(e.id);
-    if (c == null) continue;
-    if (!byComm.has(c)) byComm.set(c, []);
-    byComm.get(c).push(e.id);
-  }
-  const rankIn = new Map();
-  for (const members of byComm.values()) {
-    members.sort((x, y) => (deg.get(y) || 0) - (deg.get(x) || 0) || x - y);
-    members.forEach((id, i) => rankIn.set(id, i + 1));
-  }
 
-  // 判定历史: done 结案 / 未过期 defer / 已判 pair(link·reject·未过期 defer)
+  // 判定历史: done 结案 / 未过期 defer / 已判 pair(link·reject·未过期 defer) + 被拒冷却计数
   const reviews = dbListReviews();
   const nowT = Date.now();
   const doneIds = new Set();
   const activeDefer = new Set();
   const judgedPairs = new Set();
+  const rejectCnt = new Map();
   for (const rv of reviews) {
     if (rv.verdict === 'done') doneIds.add(rv.event_id);
     const deferActive = rv.verdict === 'defer' && rv.defer_until && Date.parse(rv.defer_until) > nowT;
@@ -1352,8 +1388,24 @@ function remoteCausalCandidates(params) {
     if (rv.candidate_id != null) {
       const pk = Math.min(rv.event_id, rv.candidate_id) + ':' + Math.max(rv.event_id, rv.candidate_id);
       if (rv.verdict === 'link' || rv.verdict === 'reject' || deferActive) judgedPairs.add(pk);
+      if (rv.verdict === 'reject') {
+        rejectCnt.set(rv.event_id, (rejectCnt.get(rv.event_id) || 0) + 1);
+      }
     }
   }
+
+  const vecCache = new Map();
+  const wholeVecOf = (id) => {
+    if (!vecCache.has(id)) vecCache.set(id, vecReady ? readVecRow('vec_events', id * EVENT_ROWID_SCALE) : null);
+    return vecCache.get(id);
+  };
+  const cosOf = (idA, idB) => {
+    const va = wholeVecOf(idA), vb = wholeVecOf(idB);
+    if (!va || !vb || va.length !== vb.length) return 0;
+    let dot = 0;
+    for (let k = 0; k < va.length; k++) dot += va[k] * vb[k];
+    return Math.round(dot * 10000) / 10000;
+  };
 
   const spanEnd = (e) => e.time_span_end ?? e.time_span_start;
   const cands = [];
@@ -1364,9 +1416,9 @@ function remoteCausalCandidates(params) {
     for (let j = i + 1; j < evRows.length; j++) {
       const b = evRows[j];
       if (doneIds.has(b.id) || activeDefer.has(b.id)) continue;
-      if (na.has(b.id)) continue;                                        // 已有边 → 不是远端(hop1 的地盘)
+      if (na.has(b.id)) continue;                                        // 已有边 → 不是远端
       const ca = commOf.get(a.id), cb = commOf.get(b.id);
-      if (ca != null && cb != null && ca === cb) continue;               // 同社区 → hop3 的地盘
+      if (ca != null && cb != null && ca === cb) continue;               // 同社区 → 非跨群远端
       const aS = tsMs(a.time_span_start), bS = tsMs(b.time_span_start);
       const aE = tsMs(spanEnd(a)), bE = tsMs(spanEnd(b));
       if (aS == null || bS == null || aE == null || bE == null) continue;
@@ -1377,11 +1429,9 @@ function remoteCausalCandidates(params) {
       const gap = Math.floor((tsMs(late.time_span_start) - tsMs(spanEnd(early))) / 86400000);
       if (gap < gapMin || gap > gapMax) continue;
       if (judgedPairs.has(Math.min(a.id, b.id) + ':' + Math.max(a.id, b.id))) continue;
-      // 评分: 结构位(群内前3) + 重要度 + 远而不隔(共同邻居)
-      let score = 1.0;
-      if ((rankIn.get(early.id) || 99) <= 3) score += 0.75;
-      if ((rankIn.get(late.id) || 99) <= 3) score += 0.75;
-      score += 0.5 * ((early.importance ?? 0.5) + (late.importance ?? 0.5));
+
+      // 2026-12-02 升级：砍掉无文本依据的盲配与不可信 importance —— 要求必须有稀有硬锚点共现或共同邻居才进入语义检验
+      const shared = sharedAnchorsOf(early, late);
       const ne = adj.get(early.id) || new Set();
       const nl = adj.get(late.id) || new Set();
       let common = 0;
@@ -1390,18 +1440,23 @@ function remoteCausalCandidates(params) {
         common++;
         if (commonTitles.length < 3) commonTitles.push(evTitleById.get(u) ?? `#${u}`);
       }
-      score += 0.25 * Math.min(common, 4);
-      cands.push({ early, late, gap, score, common, commonTitles });
+      if (shared.length === 0 && common === 0) continue;
+      const semCos = cosOf(early.id, late.id);
+      if (shared.length === 0 && semCos < 0.58) continue;
+
+      const rejPenalty = 1 + 0.35 * ((rejectCnt.get(late.id) || 0) + 0.5 * (rejectCnt.get(early.id) || 0));
+      const rawScore = 1.0 + 1.8 * Math.max(0, semCos - 0.45) + 0.65 * Math.min(shared.length, 3) + 0.25 * Math.min(common, 4);
+      const score = rawScore / rejPenalty;
+      cands.push({ early, late, gap, score, common, commonTitles, shared, semCos });
     }
   }
   cands.sort((x, y) => y.score - x.score || x.gap - y.gap);
   const limit = clampInt(params.limit, 5, 1, 10);
   const evCard = (e) => ({
-    id: e.id, title: e.title, event_type: e.event_type,
+    id: e.id, title: e.title, summary: e.summary ?? null, event_type: e.event_type,
     time_span: (e.time_span_start ?? '?') + (e.time_span_end && e.time_span_end !== e.time_span_start ? ' → ' + e.time_span_end : ''),
     community: (() => { const c = commOf.get(e.id); return c == null ? null : (commName.get(c) ?? `社区${c}`); })(),
-    importance: e.importance ?? 0.5, degree: deg.get(e.id) || 0,
-    summary: e.summary ?? null,
+    degree: deg.get(e.id) || 0,
   });
   return {
     ok: true, mode: 'remote',
@@ -1409,10 +1464,12 @@ function remoteCausalCandidates(params) {
     candidates: cands.slice(0, limit).map((c) => ({
       early: evCard(c.early), late: evCard(c.late), gap_days: c.gap,
       score: Math.round(c.score * 100) / 100,
+      ...(c.semCos ? { semantic_score: c.semCos } : {}),
+      ...(c.shared?.length ? { shared_anchors: c.shared } : {}),
       common_neighbors: { count: c.common, titles: c.commonTitles },
       suggest: `判读: archive_causal_review { event_id: ${c.late.id}, candidate_id: ${c.early.id}, verdict: 'link' | 'reject', reason: '...' } — 方向默认早→晚, 可用 direction 覆盖`,
     })),
-    note: '远端候选 = 跨故事群 + 无任何边 + 时间不重叠且间隔在走廊内; 按结构位(群内度数前3)/重要度/远而不隔排序。因果与否由反思者判读——人在环, 不自动建边。判过的 pair 不再出。',
+    note: '远端草蛇灰线 = 跨故事群 + 无直接边 + 时序走廊内 + 具备稀有硬锚点共现或亚阈值语义咬合(cos≥0.58)，按文本证据与共同邻居排序(不依赖跨窗口 importance)。',
   };
 }
 
@@ -1488,11 +1545,35 @@ function createManualLink(body) {
   return { edge };
 }
 function deleteManualLink(a, b, type) {
-  return DB.prepare(`DELETE FROM event_edges WHERE event_a = ? AND event_b = ? AND edge_type = ? AND detail LIKE '%manual%'`)
-    .run(Math.min(a, b), Math.max(a, b), type).changes;
+  const ea = Math.min(a, b), eb = Math.max(a, b);
+  const changes = DB.prepare(`DELETE FROM event_edges WHERE event_a = ? AND event_b = ? AND edge_type = ? AND detail LIKE '%manual%'`)
+    .run(ea, eb, type).changes;
+  // 2026-12-02：解除 causal 边时同步移除 causal_review_state 中该 pair 的 link 锁定状态，允许后续重判或修正
+  if (changes > 0 && type === 'causal') {
+    DB.prepare('DELETE FROM causal_review_state WHERE review_key = ?').run(`pair:${ea}:${eb}`);
+  }
+  return changes;
 }
 
 // ━━━ 因果反思层（云端移植，纯图逻辑无 AI）━━━
+
+// ━━━ 稀有硬锚点提取（《…》/「…」/“…”/家规N/sumi_N/rin_N/专名；限定全库 2<=df<=12 参与候选生成）━━━
+const ANCHOR_STOP = new Set(['true', 'false', 'null', 'http', 'https', 'json', 'text', 'with', 'from', 'that', 'this', 'have', 'will', 'then', 'when', 'what']);
+function extractRawAnchors(text) {
+  const s = String(text ?? '');
+  const out = new Set();
+  for (const m of s.matchAll(/《([^》\n]{2,20})》/g)) out.add(`《${m[1].trim()}》`);
+  for (const m of s.matchAll(/「([^」\n]{2,14})」/g)) out.add(`「${m[1].trim()}」`);
+  for (const m of s.matchAll(/“([^”\n]{2,14})”/g)) out.add(`“${m[1].trim()}”`);
+  for (const m of s.matchAll(/家规[一二三四五六七八九十百\d]+/g)) out.add(m[0]);
+  for (const m of s.matchAll(/\b(?:sumi|rin)_\d+\b/gi)) out.add(m[0].toLowerCase());
+  for (const m of s.matchAll(/\b[a-zA-Z][a-zA-Z0-9_-]{3,20}\b/g)) {
+    const w = m[0].toLowerCase();
+    if (!ANCHOR_STOP.has(w)) out.add(w);
+  }
+  return [...out];
+}
+
 function parseEdgeDir(detail, a, b, ta, tb) {
   if (detail) {
     try {
@@ -1524,19 +1605,41 @@ function evidenceOf(detail) {
 function loadProbeGraph() {
   const evs = DB.prepare('SELECT id, title, event_type, summary, time_span_start, time_span_end, importance FROM events').all();
   const commOf = new Map();
+  const commName = new Map();
   try {
-    const comms = DB.prepare('SELECT id, member_ids FROM event_communities').all();
+    const comms = DB.prepare('SELECT id, name, member_ids FROM event_communities').all();
     for (const c of comms) {
+      commName.set(c.id, c.name ? c.name : `未命名·社区${c.id}`);
       const members = JSON.parse(c.member_ids);
       for (const m of members) if (!commOf.has(m)) commOf.set(m, c.id);
     }
   } catch {}
+  // 提取全库稀有硬锚点（2 <= df <= 12）：《书名/篇名》、「引号短语」、家规NN、sumi_N/rin_N、专有英文词
+  const rawByEv = new Map();
+  const df = new Map();
+  for (const e of evs) {
+    const anchors = extractRawAnchors(`${e.title}\n${e.summary || ''}`);
+    rawByEv.set(e.id, anchors);
+    for (const a of anchors) df.set(a, (df.get(a) || 0) + 1);
+  }
+  const anchorIndex = new Map();
   const evMap = new Map();
   for (const e of evs) {
+    const rare = (rawByEv.get(e.id) || []).filter((a) => {
+      const c = df.get(a) || 0;
+      return c >= 2 && c <= 12;
+    });
+    for (const a of rare) {
+      if (!anchorIndex.has(a)) anchorIndex.set(a, []);
+      anchorIndex.get(a).push(e.id);
+    }
+    const cid = commOf.get(e.id) ?? null;
     evMap.set(e.id, {
       id: e.id, title: e.title, event_type: e.event_type, summary: e.summary ?? null,
       time_span_start: e.time_span_start, time_span_end: e.time_span_end,
-      importance: e.importance ?? 0.5, community_id: commOf.get(e.id) ?? null, degree: 0,
+      importance: e.importance ?? 0.5, community_id: cid,
+      community_name: cid != null ? (commName.get(cid) ?? `社区${cid}`) : null,
+      degree: 0, anchors: rare,
     });
   }
   const byEvent = new Map();
@@ -1550,110 +1653,283 @@ function loadProbeGraph() {
     };
     const arrA = byEvent.get(a) ?? []; arrA.push(pe); byEvent.set(a, arrA);
     const arrB = byEvent.get(b) ?? []; arrB.push(pe); byEvent.set(b, arrB);
-    evMap.get(a).degree++;
-    evMap.get(b).degree++;
+    if (evMap.has(a)) evMap.get(a).degree++;
+    if (evMap.has(b)) evMap.get(b).degree++;
   }
-  return { evs: evMap, byEvent };
+  return { evs: evMap, byEvent, anchorIndex };
 }
-function probeCandidates(g, y, mode, excludedPairs, limit) {
+function checkCausalTime(x, y, mode) {
+  const xS = tsMs(x.time_span_start), yS = tsMs(y.time_span_start);
+  if (xS === null || yS === null) return null;
+  const xE = tsMs(x.time_span_end ?? x.time_span_start) ?? xS;
+  const yE = tsMs(y.time_span_end ?? y.time_span_start) ?? yS;
+  const xSpan = Math.max(0, xE - xS), ySpan = Math.max(0, yE - yS);
+  if (x.event_type === 'period' && xS <= yS && xE >= yE && xSpan > ySpan + 86400000) return null;
+  if (y.event_type === 'period' && yS <= xS && yE >= xE && ySpan > xSpan + 86400000) return null;
+  if (xS === yS && xE === yE) {
+    if (mode === 'cause' && x.id < y.id) return { sameDay: true, gapDays: 0 };
+    if (mode === 'effect' && x.id > y.id) return { sameDay: true, gapDays: 0 };
+    return null;
+  }
+  if (mode === 'cause') {
+    if (xS < yS) return { sameDay: false, gapDays: Math.max(0, (yS - xE) / 86400000) };
+    return null;
+  }
+  if (xS > yS) return { sameDay: false, gapDays: Math.max(0, (xS - yE) / 86400000) };
+  return null;
+}
+
+function sharedAnchorsOf(x, y) {
+  if (!x?.anchors?.length || !y?.anchors?.length) return [];
+  const setY = new Set(y.anchors);
+  return x.anchors.filter((a) => setY.has(a)).slice(0, 4);
+}
+
+function findFragBridgeHits(yId) {
+  const hits = new Map(); // eventId -> { score, xFrag, yFrag }
+  if (!vecReady) return hits;
+  try {
+    const ySpecs = DB.prepare('SELECT rowid, kind, frag_text FROM vec_events_meta WHERE event_id = ? ORDER BY rowid ASC LIMIT 7').all(yId);
+    const qKnn = DB.prepare('SELECT rowid, distance FROM vec_events WHERE embedding MATCH ? AND k = ?');
+    const qMeta = DB.prepare('SELECT event_id, kind, frag_text FROM vec_events_meta WHERE rowid = ?');
+    for (const ys of ySpecs) {
+      const vec = readVecRow('vec_events', Number(ys.rowid));
+      if (!vec) continue;
+      const rows = qKnn.all(vecBind(vec), 16);
+      for (const row of rows) {
+        const meta = qMeta.get(Number(row.rowid));
+        if (!meta || meta.event_id === yId) continue;
+        const cos = Math.round((1 - (row.distance * row.distance) / 2) * 10000) / 10000;
+        if (cos < 0.60 || cos >= 0.94) continue; // <0.60 弱，>=0.94 多为重复建档
+        const prev = hits.get(meta.event_id);
+        if (!prev || cos > prev.score) {
+          hits.set(meta.event_id, {
+            score: cos,
+            xFrag: meta.frag_text ? meta.frag_text.slice(0, 140) : undefined,
+            yFrag: ys.frag_text ? ys.frag_text.slice(0, 140) : undefined,
+          });
+        }
+      }
+    }
+  } catch {}
+  return hits;
+}
+
+function weightedPickOne(items, weightFn) {
+  if (!items || items.length === 0) return null;
+  if (items.length === 1) return items[0];
+  const weights = items.map((it) => Math.max(0.0001, Number(weightFn(it)) || 0.0001));
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = Math.random() * total;
+  for (let i = 0; i < items.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return items[i];
+  }
+  return items[items.length - 1];
+}
+
+function probeCandidates(g, y, mode, excludedPairs, limit, opts = {}) {
   const seen = new Map();
-  const yT = tsMs(y.time_span_start);
   const pairKey = (a, b) => `${Math.min(a, b)}:${Math.max(a, b)}`;
-  const inTime = (x, base) => {
-    if (base === null) return false;
-    const xt = tsMs(x.time_span_start);
-    return xt !== null && (mode === 'cause' ? xt < base : xt > base);
-  };
-  const temporalScore = (x, base) => {
-    const xt = tsMs(x.time_span_start);
-    if (xt === null || base === null) return 0;
-    return 1 / (1 + Math.abs(xt - base) / 86400000);
-  };
+  const temporalDecay = (gapDays) => 1 / (1 + Math.max(0, gapDays));
   const add = (c) => {
     const prev = seen.get(c.event.id);
     if (!prev) seen.set(c.event.id, c);
     else if (c.score > prev.score) { prev.score = c.score; prev.hop = c.hop; prev.kind = c.kind; prev.paths = c.paths; if (c.evidence !== undefined) prev.evidence = c.evidence; }
     else if (prev.paths.length < 3) prev.paths.push(...c.paths);
   };
-  // 第 1 层: 已有非 causal 边 → "提升为因果" 候选
+  const fragHits = opts.withFragKnn === false ? new Map() : findFragBridgeHits(y.id);
+
+  // 池 1 (promotion, hop=1): 已有 thematic/overlap 边 + 时间与容器关系合规
   for (const e of g.byEvent.get(y.id) ?? []) {
     if (e.edge_type === 'causal') continue;
     const xId = e.a === y.id ? e.b : e.a;
     const x = g.evs.get(xId);
-    if (!x) continue;
-    if (excludedPairs.has(pairKey(y.id, x.id))) continue;
-    if (!inTime(x, yT)) continue;
-    const score = e.weight + 0.8 * temporalScore(x, yT) + 0.5 * (x.community_id === y.community_id ? 1 : 0) + 0.3;
-    const evidence = evidenceOf(e.detail);
+    if (!x || excludedPairs.has(pairKey(y.id, x.id))) continue;
+    if (x.title.trim() === y.title.trim()) continue; // 防同事件重复建档互推（如 #447/#448, #503/#505, #504/#506）
+    const tr = checkCausalTime(x, y, mode);
+    if (!tr) continue;
+    const shared = sharedAnchorsOf(x, y);
+    const fh = fragHits.get(x.id);
+    // 同日事件若仅靠 overlap 边且无语义/锚点咬合，不盲推
+    if (tr.sameDay && e.edge_type === 'overlap' && !fh && shared.length === 0) continue;
+    const evObj = { ...(evidenceOf(e.detail) || {}) };
+    if (tr.sameDay && (evObj.semantic_score ?? 0) >= 0.94) continue; // 同日且余弦>=0.94 多为重复建档副本
+    if (fh && (!evObj.semantic_score || fh.score > evObj.semantic_score)) {
+      evObj.semantic_score = fh.score;
+      if (fh.xFrag && !evObj.frag_text) evObj.frag_text = fh.xFrag;
+      if (fh.yFrag) evObj.target_frag_text = fh.yFrag;
+    }
+    if (shared.length) evObj.shared_anchors = shared;
+    const semBoost = evObj.semantic_score ? (evObj.semantic_score - 0.5) * 1.6 : 0;
+    const score = e.weight + semBoost + 0.8 * temporalDecay(tr.gapDays) + 0.35 * Math.min(shared.length, 3) + 0.3;
     add({
       event: x, score, hop: 1, kind: 'promotion',
-      ...(evidence ? { evidence } : {}),
+      ...(Object.keys(evObj).length ? { evidence: evObj } : {}),
       paths: [{
         steps: [{ from: x.id, to: y.id, edge_type: e.edge_type, weight: e.weight }],
-        note: `已有 ${e.edge_type} 边(权重 ${e.weight.toFixed(1)}), 时间上${mode === 'cause' ? '在前' : '在后'} → 可考虑提升为因果`,
+        note: `已有 ${e.edge_type} 边${evObj.semantic_score ? `(cos=${evObj.semantic_score})` : ''}${shared.length ? ` + 共同锚点${shared.join('/')}` : ''}, ${tr.sameDay ? '同日事件(link 时请传 direction 指明先后)' : `时间在${mode === 'cause' ? '前' : '后'}`}`,
       }],
     });
   }
-  // 第 2 层: 两跳: X ─thematic/overlap─ W ─causal─ Y
+
+  // 池 2 (frag_bridge, hop=1): 整篇未达 thematic 边阈值或跨社区，但局部自然段 frag 余弦>=0.62 或稀有硬锚点共现
+  const bridgeCandIds = new Set([...fragHits.keys()]);
+  for (const a of y.anchors ?? []) {
+    for (const id of g.anchorIndex?.get(a) ?? []) if (id !== y.id) bridgeCandIds.add(id);
+  }
+  for (const xId of bridgeCandIds) {
+    const x = g.evs.get(xId);
+    if (!x || excludedPairs.has(pairKey(y.id, x.id))) continue;
+    if (x.title.trim() === y.title.trim()) continue;
+    if ((g.byEvent.get(y.id) ?? []).some((e) => e.edge_type === 'causal' && (e.a === x.id || e.b === x.id))) continue;
+    const tr = checkCausalTime(x, y, mode);
+    if (!tr) continue;
+    const fh = fragHits.get(x.id);
+    const shared = sharedAnchorsOf(x, y);
+    const cos = fh?.score ?? 0;
+    if (cos < 0.62 && !(cos >= 0.60 && shared.length >= 1) && shared.length < 2) continue;
+    const score = 1.35 + (cos ? (cos - 0.5) * 2.4 : 0) + 0.45 * Math.min(shared.length, 3) + 0.6 * temporalDecay(tr.gapDays);
+    const evObj = {};
+    if (cos) evObj.semantic_score = cos;
+    if (fh?.xFrag) evObj.frag_text = fh.xFrag;
+    if (fh?.yFrag) evObj.target_frag_text = fh.yFrag;
+    if (shared.length) evObj.shared_anchors = shared;
+    const whyParts = [];
+    if (cos) whyParts.push(`局部段落咬合 cos=${cos}`);
+    if (shared.length) whyParts.push(`共同锚点 ${shared.join('/')}`);
+    add({
+      event: x, score, hop: 1, kind: 'frag_bridge',
+      evidence: evObj,
+      paths: [{
+        steps: [{ from: x.id, to: y.id, edge_type: 'frag_bridge', weight: Math.round(score * 100) / 100 }],
+        note: `${whyParts.join(' + ')}（间隔 ${Math.round(tr.gapDays)} 天${tr.sameDay ? '·同日' : ''}）→ 合揉事件里的局部伏笔与兑现`,
+      }],
+    });
+  }
+
+  // 池 3 (two_hop, hop=2): 沿已确认的 causal 边断头顺延（要求 X—W 必须有 thematic 语义边或硬锚点共现，不再靠纯 overlap 乱跳）
   for (const e of g.byEvent.get(y.id) ?? []) {
     if (e.edge_type !== 'causal') continue;
     const wId = e.a === y.id ? e.b : e.a;
     const w = g.evs.get(wId);
     if (!w) continue;
-    const wT = tsMs(w.time_span_start);
     const wToY = mode === 'cause'
       ? (e.dir === 'a→b' ? e.b === y.id : e.dir === 'b→a' ? e.a === y.id : true)
       : (e.dir === 'a→b' ? e.a === y.id : e.dir === 'b→a' ? e.b === y.id : true);
     if (!wToY) continue;
-    if (yT !== null && wT !== null) {
-      if (mode === 'cause' && wT > yT) continue;
-      if (mode === 'effect' && wT < yT) continue;
-    }
+    if (!checkCausalTime(w, y, mode)) continue;
     const wReason = edgeReasonOf(e.detail);
     for (const e2 of g.byEvent.get(wId) ?? []) {
       if (e2.edge_type === 'causal') continue;
       if (e2.a === y.id || e2.b === y.id) continue;
       const xId = e2.a === wId ? e2.b : e2.a;
       const x = g.evs.get(xId);
-      if (!x) continue;
-      if (excludedPairs.has(pairKey(y.id, x.id))) continue;
-      if (!inTime(x, wT)) continue;
-      const score = e.weight + e2.weight + 0.8 * temporalScore(x, yT) + 0.5 * (x.community_id === y.community_id ? 1 : 0) - 1.0;
+      if (!x || excludedPairs.has(pairKey(y.id, x.id))) continue;
+      const trXW = checkCausalTime(x, w, mode);
+      const trXY = checkCausalTime(x, y, mode);
+      if (!trXW || !trXY) continue;
+      const sharedXY = sharedAnchorsOf(x, y);
+      const sharedXW = sharedAnchorsOf(x, w);
+      const fh = fragHits.get(x.id);
+      if (e2.edge_type !== 'thematic' && !fh && sharedXY.length === 0 && sharedXW.length === 0) continue;
+      const ev2 = evidenceOf(e2.detail) || {};
+      if (sharedXY.length) ev2.shared_anchors = sharedXY;
+      const score = 1.6 + (e2.edge_type === 'thematic' ? 0.9 : 0.3) + (fh ? (fh.score - 0.5) : 0) + 0.35 * Math.min(sharedXY.length + sharedXW.length, 3) + 0.6 * temporalDecay(trXY.gapDays);
       add({
         event: x, score, hop: 2, kind: 'two_hop',
+        ...(Object.keys(ev2).length ? { evidence: ev2 } : {}),
         paths: [{
           steps: [
             { from: x.id, to: wId, edge_type: e2.edge_type, weight: e2.weight },
             { from: wId, to: y.id, edge_type: 'causal', weight: e.weight, reason: wReason.reason },
           ],
-          note: `「${x.title}」与「${w.title}」${mode === 'cause' ? '相近且早于 W' : '相近且晚于 W'}, 而 W 是 Y 已确认的${mode === 'cause' ? '原因' : '结果'} → ${mode === 'cause' ? 'X 可能是深层上游' : 'X 可能是深层下游'}`,
+          note: `沿已知因果链「${w.title}」顺延：X 与 W 有${e2.edge_type === 'thematic' ? '语义边' : '锚点/片段咬合'}，且 W 是 Y 已确认的${mode === 'cause' ? '原因' : '结果'}`,
         }],
       });
     }
   }
-  // 第 3 层: 同社区未连(弱信号)
+
+  // 池 3.5 (community, hop=3, 同故事群章节视野补充):
+  // 为 0 上下文入场的夜巡保留「同章节事件」视野——当高证据池未填满名额时，优先补充同故事群内时间邻近的事件
   if (y.community_id != null) {
     for (const x of g.evs.values()) {
-      if (x.id === y.id || x.community_id !== y.community_id) continue;
+      if (x.id === y.id || x.community_id !== y.community_id || seen.has(x.id)) continue;
+      if (x.title.trim() === y.title.trim()) continue;
       if (excludedPairs.has(pairKey(y.id, x.id))) continue;
-      if (!inTime(x, yT)) continue;
       if ((g.byEvent.get(y.id) ?? []).some((e) => e.a === x.id || e.b === x.id)) continue;
-      const score = 0.5 + 0.8 * temporalScore(x, yT) - 2.0;
+      const tr = checkCausalTime(x, y, mode);
+      if (!tr) continue;
+      const shared = sharedAnchorsOf(x, y);
+      const score = 0.65 + 0.85 * temporalDecay(tr.gapDays) + 0.3 * Math.min(shared.length, 2);
       add({
         event: x, score, hop: 3, kind: 'community',
-        paths: [{ steps: [], note: `与 Y 同属一个故事群, 时间${mode === 'cause' ? '在前' : '在后'}, 尚无任何边 — 最弱的线索` }],
+        ...(shared.length ? { evidence: { shared_anchors: shared } } : {}),
+        paths: [{ steps: [], note: `同属故事群「${y.community_name ?? y.community_id}」, 时间在${mode === 'cause' ? '前' : '后'}(间隔 ${Math.round(tr.gapDays)} 天) — 章节内上下文线索` }],
       });
     }
   }
-  return [...seen.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+
+  const evidenceRanked = [...seen.values()].sort((a, b) => b.score - a.score);
+
+  // 池 4 (temporal_blind, hop=1, 结构化随机探针):
+  // 专破「下雨→买伞」「白天受挫→夜里反常」这类语义向量空间极远、词面零重合、但在生活现场紧邻(0~5天)的跨话题真因果。
+  // 从尚未进入证据池、且时间间隔在 0~5 天内的未判事件中，按时间邻近度加权随机抽 1 个，并在 limit>=2 时保送 1 席同台对比。
+  if (opts.includeBlind !== false) {
+    const blindPool = [];
+    for (const x of g.evs.values()) {
+      if (x.id === y.id || seen.has(x.id)) continue;
+      if (x.title.trim() === y.title.trim()) continue;
+      if (excludedPairs.has(pairKey(y.id, x.id))) continue;
+      if ((g.byEvent.get(y.id) ?? []).some((e) => e.edge_type === 'causal' && (e.a === x.id || e.b === x.id))) continue;
+      const tr = checkCausalTime(x, y, mode);
+      if (!tr || tr.gapDays > 5) continue;
+      blindPool.push({ x, tr, weight: 1 / (1 + tr.gapDays * 0.8) });
+    }
+    if (blindPool.length > 0) {
+      const pickedBlind = weightedPickOne(blindPool, (b) => b.weight);
+      if (pickedBlind) {
+        const { x, tr } = pickedBlind;
+        const blindCand = {
+          event: x,
+          score: Math.round((1.15 + 0.5 * temporalDecay(tr.gapDays)) * 100) / 100,
+          hop: 1,
+          kind: 'temporal_blind',
+          evidence: { gap_days: Math.round(tr.gapDays), same_day: tr.sameDay, blind_probe: true },
+          paths: [{
+            steps: [{ from: x.id, to: y.id, edge_type: 'temporal_blind', weight: 1.0 }],
+            note: `【时序盲盒·跨话题探针】不看词面相似，从${mode === 'cause' ? '前' : '后'} ${Math.round(tr.gapDays)} 天内随机抽出的邻近生活现场事件——专查“下雨→买伞”式跨话题因果；若无关请直接 reject`,
+          }],
+        };
+        if (evidenceRanked.length < limit) {
+          return [...evidenceRanked, blindCand];
+        }
+        if (limit >= 2) {
+          return [...evidenceRanked.slice(0, limit - 1), blindCand];
+        }
+      }
+    }
+  }
+  return evidenceRanked.slice(0, limit);
 }
 function dbListReviews() {
-  return DB.prepare('SELECT event_id, candidate_id, verdict, defer_until FROM causal_reviews').all()
+  return DB.prepare('SELECT event_id, candidate_id, verdict, defer_until FROM causal_review_state').all()
     .map((r) => ({ event_id: r.event_id, candidate_id: r.candidate_id, verdict: r.verdict, defer_until: r.defer_until }));
 }
 function dbApplyReviewVerdict(verdict, eventId, candidateId, reason, decidedBy, days, dirOverride) {
   const now = ts();
+  const key = causalReviewKey(eventId, candidateId);
+  if (verdict === 'reopen') {
+    DB.prepare(`INSERT INTO causal_reviews (event_id, candidate_id, verdict, reason, decided_by, decided_at, defer_until) VALUES (?, ?, ?, ?, ?, ?, NULL)`)
+      .run(eventId, candidateId, 'reopen', reason || 'reopen', decidedBy, now);
+    DB.prepare('DELETE FROM causal_review_state WHERE review_key = ?').run(key);
+    return { ok: true, reopened: key };
+  }
   const deferUntil = verdict === 'defer' ? new Date(Date.now() + (days ?? 14) * 86400000).toISOString() : null;
+  const current = DB.prepare('SELECT verdict FROM causal_review_state WHERE review_key = ?').get(key);
+  if (current?.verdict === 'link' && verdict !== 'link') {
+    return { ok: false, error: '这个 pair 已经确认过 causal 边；如需修正，请先解除 causal 边' };
+  }
   let edge;
   if (verdict === 'link') {
     if (!candidateId) return { ok: false, error: 'link 需要 candidate_id' };
@@ -1673,6 +1949,18 @@ function dbApplyReviewVerdict(verdict, eventId, candidateId, reason, decidedBy, 
   }
   DB.prepare(`INSERT INTO causal_reviews (event_id, candidate_id, verdict, reason, decided_by, decided_at, defer_until) VALUES (?, ?, ?, ?, ?, ?, ?)`)
     .run(eventId, candidateId, verdict, reason, decidedBy, now, deferUntil);
+  // pair 级新判定意味着事件级 done/defer 已被重新打开；否则旧的 event 状态会继续遮蔽这次明确判定。
+  if (candidateId != null) DB.prepare('DELETE FROM causal_review_state WHERE review_key = ?').run(`event:${eventId}`);
+  DB.prepare(`
+    INSERT INTO causal_review_state
+      (review_key, event_id, candidate_id, verdict, reason, decided_by, decided_at, defer_until)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(review_key) DO UPDATE SET
+      event_id=excluded.event_id, candidate_id=excluded.candidate_id,
+      verdict=excluded.verdict, reason=excluded.reason,
+      decided_by=excluded.decided_by, decided_at=excluded.decided_at,
+      defer_until=excluded.defer_until
+  `).run(key, eventId, candidateId, verdict, reason, decidedBy, now, deferUntil);
   return { ok: true, edge };
 }
 
@@ -1719,10 +2007,14 @@ function applyOneVerdict(item, fallbackDecidedBy) {
   const eventId = Number(item.event_id);
   const verdict = String(item.verdict ?? '');
   if (!Number.isFinite(eventId) || eventId <= 0) return { ok: false, error: 'event_id required' };
-  if (!['link', 'reject', 'done', 'defer'].includes(verdict)) return { ok: false, error: 'verdict 必须是 link / reject / done / defer' };
+  if (!dbGetEvent(eventId)) return { ok: false, error: 'event not found' };
+  if (!['link', 'reject', 'done', 'defer', 'reopen'].includes(verdict)) return { ok: false, error: 'verdict 必须是 link / reject / done / defer / reopen' };
   const candidateId = item.candidate_id != null ? Number(item.candidate_id) : null;
   if ((verdict === 'link' || verdict === 'reject') && (candidateId == null || !Number.isFinite(candidateId) || candidateId <= 0)) {
     return { ok: false, error: 'link/reject 需要 candidate_id' };
+  }
+  if (candidateId != null && (!Number.isFinite(candidateId) || candidateId <= 0 || !dbGetEvent(candidateId))) {
+    return { ok: false, error: 'candidate event not found' };
   }
   if (verdict === 'link' && candidateId === eventId) return { ok: false, error: '不能和自己连因果边' };
   if (verdict === 'link' && (!dbGetEvent(eventId) || !dbGetEvent(candidateId))) return { ok: false, error: 'event not found' };
@@ -1730,6 +2022,7 @@ function applyOneVerdict(item, fallbackDecidedBy) {
   const reason = String(item.reason ?? '');
   const dirRaw = String(item.direction ?? '');
   let dirOverride;
+  let sameDayAutoDir = false;
   if (dirRaw === 'a→b' || dirRaw === 'b→a') {
     dirOverride = dirRaw;
   } else if (dirRaw) {
@@ -1737,15 +2030,24 @@ function applyOneVerdict(item, fallbackDecidedBy) {
   } else if (verdict === 'link' && candidateId != null) {
     const tA = DB.prepare('SELECT time_span_start FROM events WHERE id = ?').get(candidateId)?.time_span_start;
     const tB = DB.prepare('SELECT time_span_start FROM events WHERE id = ?').get(eventId)?.time_span_start;
-    dirOverride = typeof tA === 'string' && typeof tB === 'string' && tA !== tB ? (tA < tB ? 'a→b' : 'b→a') : null;
+    if (typeof tA === 'string' && typeof tB === 'string' && tA !== tB) {
+      dirOverride = tA < tB ? 'a→b' : 'b→a';
+    } else {
+      // 同日事件未显式传 direction 时，默认 candidate_id 是 event_id 的原因(a→b)，避免退化为无向 mutual
+      dirOverride = 'a→b';
+      sameDayAutoDir = true;
+    }
   }
   const r = dbApplyReviewVerdict(verdict, eventId, candidateId, reason, decidedBy, Number(item.defer_days) > 0 ? Number(item.defer_days) : 14, dirOverride);
   if (!r.ok) return { ok: false, error: r.error ?? '判定失败' };
   const msg = {
-    link: '已确认因果并建边(causal, manual)',
+    link: sameDayAutoDir
+      ? `已确认因果并建边(#${candidateId} → #${eventId}，同日事件默认 candidate→event；若相反请用 direction:'b→a')`
+      : '已确认因果并建边(causal, manual)',
     reject: '已否决, 这个 pair 不再出题',
     done: '该事件已标记为解释清楚, 不再出题',
     defer: `已缓 ${Number(item.defer_days) > 0 ? Number(item.defer_days) : 14} 天再来`,
+    reopen: '已重新打开该事件/pair，重新回到待审队列',
   }[verdict];
   return {
     ok: true, verdict, event_id: eventId, candidate_id: candidateId,
@@ -1772,7 +2074,7 @@ const MCP_TOOLS = [
   { name: 'archive_list_communities', description: '读事件网络自动聚出的"故事群"（Louvain 社区，rebuild 自动重算）。\n\n什么时候用：\n  · 想看看"我们曾经"被机器分成了哪些章节\n  · 用户说"那段日子"，你想知道它属于哪个故事群\n\n每个社区：名字/成员事件标题/核心事件/内部边数/时间跨度。起名用 archive_community_rename。', inputSchema: { type: 'object', properties: { limit: { type: 'number', description: '返回社区数上限, 默认 50, 最大 100' } } } },
   { name: 'archive_community_rename', description: '给一个故事群命名（或改备注）。名字挂在这个社区上——rebuild 时按成员重叠 ≥80% 保留。\n\n什么时候用：你看着一堆事件觉得"这是一章"——名字是人的反思：机器分堆，你说"这一堆是什么"。\n比如："命名与归属"、"那一夜"、"儿童节书房期"。', inputSchema: { type: 'object', properties: { community_id: { type: 'number', description: '社区 id（从 archive_list_communities 拿）' }, name: { type: 'string', description: '社区新名字。传空字符串 = 清空名字回到未命名。' }, note: { type: 'string', description: '可选备注（比如为什么这样命名）' } }, required: ['community_id', 'name'] } },
   { name: 'archive_community_delete', description: '删除一个社区记录（仅聚类数据，不影响事件和边）。下次 rebuild 会重新聚出（默认名）。\n\n什么时候用：社区划分不合理想让它消失，或想让它以默认名重新出现。', inputSchema: { type: 'object', properties: { community_id: { type: 'number', description: '社区 id' } }, required: ['community_id'] } },
-  { name: 'archive_event_unlink', description: '解除两个事件之间的手动边（只删 manual 标记的）。自动边不受影响。\n\n什么时候用：这条边连错了、或你改变了对它们关系的判断时。', inputSchema: { type: 'object', properties: { event_a: { type: 'number', description: '第一个事件 id' }, event_b: { type: 'number', description: '第二个事件 id' }, edge_type: { type: 'string', enum: ['causal', 'overlap', 'thematic'], description: '要解除的边类型' } }, required: ['event_a', 'event_b', 'edge_type'] } },
+  { name: 'archive_event_unlink', description: '解除两个事件之间的手动边（只删 manual 标记的，自动边不受影响）。解除 causal 边时，因果判定表里对应的 link 锁定状态会自动清除，这一对之后可以重新判定或重连。\n\n什么时候用：这条边连错了、或你改变了对它们关系的判断时。', inputSchema: { type: 'object', properties: { event_a: { type: 'number', description: '第一个事件 id' }, event_b: { type: 'number', description: '第二个事件 id' }, edge_type: { type: 'string', enum: ['causal', 'overlap', 'thematic'], description: '要解除的边类型' } }, required: ['event_a', 'event_b', 'edge_type'] } },
   { name: 'archive_event_graph', description: '展开一个事件周围的关联网络，按关系类型分组返回：\n  · thematic —— 语义血缘（隔了很久还相似 = 本质关联）\n  · overlap —— 同时段（时空坐标）\n  · causal —— 因果关联（人/AI 反思后的连接，带边名+理由）\n\n什么时候用：想知道"这件事和什么有关"；或发现两个事件应该有边却没有（→ archive_event_link）。\n边缺失/陈旧时用 archive_rebuild_network（慎用）。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '中心事件 id（从 archive_list_events 拿）' } }, required: ['event_id'] } },
   { name: 'archive_rebuild_network', description: '⚠️ 慎用——全量重建事件网络（增量 embed 脏事件 + 全量重算所有边 + 自动重新聚类故事群），可能耗时数十秒（本地首次全量 embed 需数十分钟）并改写整个网络。\n\n什么时候才用：\n  · 刚创建/修改过事件，确认它的边还没生成\n  · 网络明显陈旧（边缺失/错误）\n\n手动边会保留；命名过的社区按成员重叠 ≥80% 保留名字。平时别碰。', inputSchema: { type: 'object', properties: {} } },
   { name: 'archive_restore_network', description: '⚠️ 仅在 archive_rebuild_network 失败中途（网络半重建状态）时使用——把边回滚到上次 rebuild 之前。\n\n什么时候不要用：rebuild 成功之后（备份已删）；正常状态调它没有意义。', inputSchema: { type: 'object', properties: {} } },
@@ -1780,9 +2082,9 @@ const MCP_TOOLS = [
   { name: 'archive_network_stats', description: '事件网络的全局结构一览：边数与类型分布 / 连接最多的枢纽事件 top10 / 跨故事群的桥边（群与群是靠哪些事件连起来的——叙事上最值钱的连接） / 割点（拿掉就会让网络断开的枢纽事件）。\n\n什么时候用：\n  · 会话开头想从高处看一眼"网长什么样了"\n  · 想找两个故事群之间的过渡事件\n  · 想找"抽掉就散"的关键事件\n\n逐事件全量明细走 REST /archive/events/network-stats；局部结构用 archive_event_subgraph。', inputSchema: { type: 'object', properties: {} } },
   { name: 'archive_associate', description: '联想检索——给一段当下的话（或几个种子事件），在事件网做 Personalized PageRank 扩散：不只找"最像的卡"，而是"从最像的卡出发，整片网里哪里被牵动"。causal 边（权重 3.0）主导扩散方向，每条结果带 via——是被谁、用什么关系拉上来的。\n\n什么时候用：\n  · 用户说起过去的事，想看"这和网上哪些事件连在一起"——找关联而非相似，比 search_events 更适合\n  · 反思会话开头铺整片上下文\n  · 有明确种子时直接传 seeds 跳过语义步\n\n只想找相似事件用 archive_search_events。种子按 MMR 挑选（在整片网上铺开, 不挤在同一天）；返回若带 seed_warning, 说明这段话没有真正命中记忆——联想结果参考价值有限。', inputSchema: { type: 'object', properties: { context: { type: 'string', description: '当下的话——向量化后命中的事件作种子（与 seeds 二选一）' }, seeds: { type: 'array', items: { type: 'number' }, description: '直接指定种子事件 id（最多 4 个），跳过语义步' }, k: { type: 'number', description: '返回数, 默认 8, 范围 1-20' }, edge_types: { type: 'array', items: { type: 'string', enum: ['causal', 'thematic', 'overlap'] }, description: '参与扩散的边型, 默认全部' } } } },
   { name: 'archive_event_path', description: 'A→B 路径查询——"这两个事件是怎么连上的"。有界枚举简单路径（默认 ≤5 跳），按可靠性评分降序：Σ边权（causal 顺方向 ×1.2 / 逆 ×0.8，thematic 1.5，overlap 1.0）减每段 0.3 长度惩罚——短而强的链赢过长而弱的链。\n\n什么时候用：\n  · 两个事件相关但没有直连边，想看它们经由什么连起来（桥、枢纽会现形）\n  · 反思时想要"评分排序的候选路径集"而非单条贪心链\n\n1 跳邻居用 archive_event_graph；沿因果走叙事主线用 archive_causal_chain。', inputSchema: { type: 'object', properties: { from: { type: 'number', description: '起点事件 id' }, to: { type: 'number', description: '终点事件 id' }, k: { type: 'number', description: '返回几条路径, 默认 3, 范围 1-10' }, max_hops: { type: 'number', description: '最大跳数, 默认 5, 范围 2-6' }, edge_types: { type: 'array', items: { type: 'string', enum: ['causal', 'thematic', 'overlap'] }, description: '参与的边型, 默认全部' } }, required: ['from', 'to'] } },
-  { name: 'archive_causal_probe', description: '给一个事件出一份"因果候选单"——机器遍历图找可能的原因/结果，并附上证据路径，由反思者（哥哥/助手/AI）判定。\n\n模式（mode）：\n  · cause —— 找"可能导致它"的候选（时间在前）\n  · effect —— 找"它可能导致"的候选（时间在后）\n  · both —— 两边都要\n  · remote —— 远端因果候选对：**跨故事群、无任何边、时间不重叠但间隔在因果走廊内（默认 7-90 天）**——hop1-3 的结构性盲区。不围绕单个事件，出的是"时序走廊里的远端对"（结构位/重要度/远而不隔排序），判读同样走 archive_causal_review，不需要 event_id\n\n候选分四层：\n  · hop1 promotion —— 已有 thematic/overlap 边 + 时间符合 → 考虑提升为因果\n  · hop2 two_hop —— X与W相近、W是Y的已知因果 → X可能是深层上游/下游\n  · hop3 community —— 同故事群但毫无边的弱线索\n  · hop4 remote —— 跨群·无边·时序走廊（mode=remote 专用）\n\n返回每个候选的评分、路径和一句为什么。判定用 archive_causal_review（link/reject/done/defer）。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '要出题的事件 id（remote 模式不需要）' }, mode: { type: 'string', enum: ['cause', 'effect', 'both', 'remote'], description: 'remote=远端跨群因果候选(无需 event_id); 其余默认 both' }, limit: { type: 'number', description: '每侧候选数上限, 默认 5, 最大 10' }, detail: { type: 'boolean', description: '已废弃: 候选摘要现在始终是全文, 参数仅为兼容保留' }, gap_min: { type: 'number', description: 'remote: 走廊下限(天), 默认 7' }, gap_max: { type: 'number', description: 'remote: 走廊上限(天), 默认 90' } }, required: ['event_id'] } },
-  { name: 'archive_causal_review', description: '因果反思循环的核心——把「没被解释的事件」和「它们的候选」一起端上来，反思者逐个判定：\n  · link —— 确认因果：创建 causal 边（方向=时间先后，可用 direction 覆盖），记一条判定\n  · reject —— 不是因果，记下，以后不再出这道题\n  · done —— 这件事已经解释清楚了，别再给它出题\n  · defer —— 现在说不准，N 天后再来（默认14天）\n\npresent 模式：按 importance 高→低、孤立度低→高排序，挑最值得反思的事件。候选分两侧（candidate_causes=疑似原因 / candidate_effects=疑似结果），各 1 个（单侧空时另一侧补足到 2）——link 时方向默认按时间推断（早→晚），与两侧一致，想覆盖再传 direction。\n判过的(reject/link/done/defer未到期)不会再出现。每条判定都留痕，decided_by 默认 "ai"——哥哥可以写 "gege"。\n\n批量判定传 verdicts（一次事务判完）；present 可用 focus 换队列（effects=无果死胡同）；link 的返回带 echo——新边两侧一跳的因果邻域，看判定让链长成了什么样。\n\n候选不限于 probe 的近端题——probe mode=\'remote\' 端上来的**跨故事群远端对**（晚事件=event_id，早事件=candidate_id，方向默认早→晚）用完全相同的方式判定；判过的远端对同样永久沉底。', inputSchema: { type: 'object', properties: { present: { type: 'boolean', description: 'true=只端菜(看下一批要判什么), 不写任何判定。默认 true。' }, event_id: { type: 'number', description: 'verdict 模式下必填: 判哪个事件' }, candidate_id: { type: 'number', description: 'verdict 模式下必填: 判哪个候选(link/reject 用)' }, verdict: { type: 'string', enum: ['link', 'reject', 'done', 'defer'], description: 'link=确认因果建边 / reject=否决 / done=该事件无需再解释 / defer=缓几天再说' }, direction: { type: 'string', enum: ['a→b', 'b→a'], description: 'link 时可选: 覆盖时间推断的方向。"a→b"=candidate 是 event 的原因' }, reason: { type: 'string', description: 'link/reject 建议写: 因果理由 / 否决理由' }, defer_days: { type: 'number', description: 'defer 时: 多少天后重新出题, 默认 14' }, decided_by: { type: 'string', description: '判定者签名, 默认 "ai"。哥哥用 "gege"。' }, focus: { type: 'string', enum: ['causes', 'effects', 'auto'], description: 'present 模式选队列: causes=无因事件(默认) / effects=无果事件(叙事死胡同) / auto=两者并集' }, detail: { type: 'boolean', description: '已废弃: 候选摘要现在始终是全文, 参数仅为兼容保留' }, verdicts: { type: 'array', description: '批量判定: [{event_id, candidate_id?, verdict, direction?, reason?, defer_days?}] 一次事务判完(≤50), 与单条 verdict 参数互斥', items: { type: 'object', properties: { event_id: { type: 'number' }, candidate_id: { type: 'number' }, verdict: { type: 'string', enum: ['link', 'reject', 'done', 'defer'] }, direction: { type: 'string', enum: ['a→b', 'b→a'] }, reason: { type: 'string' }, defer_days: { type: 'number' } }, required: ['event_id', 'verdict'] } } }, required: [] } },
-  { name: 'archive_causal_chain', description: '沿有向因果边走一条叙事链——"因为什么才走到今天"。\n\n输入一个事件，向上游回溯原因（upstream）、向下游推演后果（downstream）。每层只展开权重最高的那条边（真正的主线），被压掉的分支记录为 branches——想深挖分支就再对那个事件走一次。\n\n返回：链上每步的边名/理由、dead ends（走到没有因果边的地方）。这是给反思者读的叙事，不是机器判因果。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '链的起点事件 id' }, depth: { type: 'number', description: '最多走几层, 默认 4, 最大 8' }, direction: { type: 'string', enum: ['upstream', 'downstream', 'both'], description: '默认 both' } }, required: ['event_id'] } },
+  { name: 'archive_causal_probe', description: '给一个事件出一份「因果候选单」（或 remote 模式下跨全网出远端对）——机器从局部段落片段、稀有锚点、已确认因果链、故事群上下文与邻近时序盲盒里收集证据，交由反思者判定。\n\n模式（mode）：\n  · cause —— 找"可能导致它"的候选（时间在前或同日）\n  · effect —— 找"它可能导致"的候选（时间在后或同日）\n  · both —— 两边都要（默认）\n  · remote —— 跨故事群远端因果对（无需 event_id）：时序走廊内（默认 7-90 天）、无直接边，按稀有锚点共现 + 亚阈值语义相似（余弦 ≥ 0.58）+ 共同邻居过滤排序\n\n候选分五类（kind）：\n  · promotion (hop 1) —— 已有 thematic/overlap 边 + 时间符合 → 考虑提升为因果\n  · frag_bridge (hop 1) —— 局部段落片段余弦 ≥ 0.60 或共享稀有锚点（书名/引号短语/规则编号/专有词）——专抓多窗口合揉事件里埋的伏笔与兑现\n  · two_hop (hop 2) —— 沿已确认因果链顺延：X 与 W 有语义边或锚点咬合，W 是 Y 的已知因果\n  · community (hop 3) —— 同故事群且时间顺序相符的章节上下文线索\n  · temporal_blind (hop 1) —— 结构化随机探针：从前后 0-5 天内不看词面相似加权随机抽的邻近生活现场事件——专查"下雨→买伞"式跨话题因果\n\n什么时候用：\n  · 想核查某个事件周边的全部因果候选\n  · 想找跨故事群的远端呼应（mode=remote）\n\n判定用 archive_causal_review（link/reject/done/defer/reopen）。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '要出题的事件 id（cause/effect/both 必填；remote 模式不需要）' }, mode: { type: 'string', enum: ['cause', 'effect', 'both', 'remote'], description: 'cause/effect/both(默认)/remote(跨群远端对, 无需 event_id)' }, limit: { type: 'number', description: '每侧候选数上限, 默认 5, 范围 1-10' }, detail: { type: 'boolean', description: '已废弃: 候选摘要现在始终是全文, 参数仅为兼容保留' }, gap_min: { type: 'number', description: 'remote: 走廊下限(天), 默认 7' }, gap_max: { type: 'number', description: 'remote: 走廊上限(天), 默认 90' } }, required: [] } },
+  { name: 'archive_causal_review', description: '因果反思循环的核心——present 模式端上一批高上下文的待解释事件（含上下游双侧候选、已连因果链上下文、附赠跨群远端对）；verdict 模式原子地记录因果判定：\n  · link —— 确认因果并建有向 causal 边（方向默认早→晚，同日默认 candidate→event，可用 direction 覆盖），返回新边两侧一跳回声\n  · reject —— 不是因果，记入当前状态表，这对不再出题\n  · done —— 该事件是自成一体的源头/终点，无需再找因果\n  · defer —— 现在说不准，N 天后再来（默认 14）\n  · reopen —— 解锁之前关闭(done/defer/reject)的事件或事件对，重回待审队列\n\npresent 模式（为 0 上下文、回合受限的夜间反思设计）：加权轮盘赌抽样三个叙事织网席位（不依赖跨窗口 importance 打分）：\n  1. chain_extend —— 已有半截因果链的断头，附带 existing_chain_context 便于顺链续接\n  2. strongest_evidence —— 局部段落片段/稀有锚点最强咬合\n  3. wild_explore —— 低频时期探索，破除语义回声室\n每个端上来的事件带全文 summary、community_name（故事群章节名）、双侧候选（candidate_causes 最多 3 个含 1 个 temporal_blind 0-5 天跨话题盲盒 + candidate_effects 最多 2~3 个），顶层另附 1 对跨群远端 remote_candidate。\n\n什么时候用：\n  · present=true（或不传判定参数）拿下一批反思题\n  · verdicts=[...]（推荐，一次原子事务最多 50 条，任一条失败整体回滚）或单条 verdict 记录判定。', inputSchema: { type: 'object', properties: { present: { type: 'boolean', description: 'true=只端菜(看下一批要判什么), 不写任何判定。默认 true。' }, event_id: { type: 'number', description: '单条判定: 判哪个事件' }, candidate_id: { type: 'number', description: '单条判定: 判哪个候选(link/reject 必填; defer/reopen 可选)' }, verdict: { type: 'string', enum: ['link', 'reject', 'done', 'defer', 'reopen'], description: 'link=确认因果建边 / reject=否决 / done=该事件无需再解释 / defer=缓几天 / reopen=解锁回队列' }, direction: { type: 'string', enum: ['a→b', 'b→a'], description: 'link 时可选: "a→b"=candidate 是 event 的原因, "b→a"=event 是 candidate 的原因' }, reason: { type: 'string', description: 'link 必填、reject/defer 建议写: 因果理由 / 否决理由' }, defer_days: { type: 'number', description: 'defer 时: 多少天后重新出题, 默认 14' }, decided_by: { type: 'string', description: '判定者签名, 默认 "ai"' }, focus: { type: 'string', enum: ['causes', 'effects', 'auto'], description: 'present 模式选队列: causes=无因事件(默认) / effects=无果事件(叙事死胡同) / auto=两者并集' }, detail: { type: 'boolean', description: '已废弃: 候选摘要现在始终是全文, 参数仅为兼容保留' }, verdicts: { type: 'array', description: '原子批量判定(1-50 条, 任一条失败整体回滚): [{event_id, candidate_id?, verdict, direction?, reason?, defer_days?}]', items: { type: 'object', properties: { event_id: { type: 'number' }, candidate_id: { type: 'number' }, verdict: { type: 'string', enum: ['link', 'reject', 'done', 'defer', 'reopen'] }, direction: { type: 'string', enum: ['a→b', 'b→a'] }, reason: { type: 'string' }, defer_days: { type: 'number' } }, required: ['event_id', 'verdict'] } } }, required: [] } },
+  { name: 'archive_causal_chain', description: '沿有向因果边走一条叙事链——"因为什么才走到今天，又通向了哪里"。\n\n输入一个事件，向上游回溯原因（upstream）、向下游推演后果（downstream）。每层优先走方向明确且能继续延伸的主干（而不是一步死胡同），被压掉的分支记录为 branches——想深挖分支就再对那个事件走一次。\n\n返回：upstream / downstream / narrative_arc——按时间顺排的完整叙事脊椎（最早源头 → 中心事件 → 最晚后果），带每步的过渡理由。这是给反思者读的叙事，不是机器判因果。\n\n什么时候用：想读穿过某个事件的主线故事；反思中想看新连的因果链长成了什么样。', inputSchema: { type: 'object', properties: { event_id: { type: 'number', description: '链的起点事件 id' }, depth: { type: 'number', description: '每个方向最多走几层, 默认 4, 范围 1-8' }, direction: { type: 'string', enum: ['upstream', 'downstream', 'both'], description: '默认 both' } }, required: ['event_id'] } },
 ];
 
 // ━━━ MCP 工具分发（与云端行为一致；兼容旧本地参数别名 uuid/id）━━━
@@ -2066,9 +2368,11 @@ async function callTool(name, a) {
     for (const e of g.byEvent.get(eventId) ?? []) {
       if (e.edge_type === 'causal') excludedPairs.add(pairKey(eventId, e.a === eventId ? e.b : e.a));
     }
+    const nowProbeMs = Date.now();
     for (const rv of dbListReviews()) {
       if (rv.candidate_id == null) continue;
-      if ((rv.verdict === 'reject' || rv.verdict === 'link') && (rv.event_id === eventId || rv.candidate_id === eventId)) {
+      const deferActive = rv.verdict === 'defer' && rv.defer_until && Date.parse(rv.defer_until) > nowProbeMs;
+      if ((rv.verdict === 'reject' || rv.verdict === 'link' || deferActive) && (rv.event_id === eventId || rv.candidate_id === eventId)) {
         excludedPairs.add(pairKey(rv.event_id, rv.candidate_id));
       }
     }
@@ -2088,19 +2392,19 @@ async function callTool(name, a) {
     }
     const candTo = (c) => ({
       event_id: c.event.id, title: c.event.title, event_type: c.event.event_type, summary: c.event.summary ?? null,
-      time_span_start: c.event.time_span_start, community_id: c.event.community_id,
+      time_span_start: c.event.time_span_start, community_id: c.event.community_id, community_name: c.event.community_name ?? null,
       score: Math.round(c.score * 100) / 100, hop: c.hop, kind: c.kind, paths: c.paths,
       ...(c.evidence ? { evidence: c.evidence } : {}),
     });
     const out = {
       ok: true,
-      center: { event_id: y.id, title: y.title, summary: y.summary ?? null, event_type: y.event_type, time_span_start: y.time_span_start, time_span_end: y.time_span_end, community_id: y.community_id, degree: y.degree },
+      center: { event_id: y.id, title: y.title, summary: y.summary ?? null, event_type: y.event_type, time_span_start: y.time_span_start, time_span_end: y.time_span_end, community_id: y.community_id, community_name: y.community_name ?? null, degree: y.degree },
       linked_causes: linkedCauses,
       linked_effects: linkedEffects,
     };
     if (mode === 'cause' || mode === 'both') out.candidate_causes = probeCandidates(g, y, 'cause', excludedPairs, limit).map(candTo);
     if (mode === 'effect' || mode === 'both') out.candidate_effects = probeCandidates(g, y, 'effect', excludedPairs, limit).map(candTo);
-    out.note = '候选只是机器出的题: 判定用 archive_causal_review(link/reject/done/defer)。hop1=已有边提升, hop2=两跳链, hop3=同社区弱线索。';
+    out.note = '候选只是机器出的题: 判定用 archive_causal_review(link/reject/done/defer/reopen)。promotion=已有边提升, frag_bridge=局部段落/稀有锚点咬合(合揉事件伏笔→兑现), two_hop=沿已知因果链顺延, community=同章节邻居, temporal_blind=0~5天跨话题时序盲盒。';
     return out;
   }
   if (name === 'archive_causal_review') {
@@ -2112,13 +2416,29 @@ async function callTool(name, a) {
       const reviews = dbListReviews();
       const doneIds = new Set();
       const deferUntil = new Map();
+      const nowMsNow = Date.now();
+      const pairKey = (x, z) => `${Math.min(x, z)}:${Math.max(x, z)}`;
+      const excludedPairs = new Set();
+      const rejectCntByEv = new Map();
+      const reviewCntByEv = new Map();
       for (const rv of reviews) {
         if (rv.verdict === 'done') doneIds.add(rv.event_id);
-        if (rv.verdict === 'defer' && rv.defer_until && rv.candidate_id == null) deferUntil.set(rv.event_id, rv.defer_until);
+        const deferActive = rv.verdict === 'defer' && rv.defer_until && Date.parse(rv.defer_until) > nowMsNow;
+        if (deferActive && rv.candidate_id == null) deferUntil.set(rv.event_id, rv.defer_until);
+        if (rv.candidate_id != null) {
+          if (rv.verdict === 'reject' || rv.verdict === 'link' || deferActive) {
+            excludedPairs.add(pairKey(rv.event_id, rv.candidate_id));
+          }
+          reviewCntByEv.set(rv.event_id, (reviewCntByEv.get(rv.event_id) || 0) + 1);
+          if (rv.verdict === 'reject') {
+            rejectCntByEv.set(rv.event_id, (rejectCntByEv.get(rv.event_id) || 0) + 1);
+          }
+        }
       }
-      const nowMsNow = Date.now();
       const missingIn = [];    // 无因: 没有 causal 边指向它
       const missingOut = [];   // 无果: 它不导向任何 causal 边(叙事死胡同)
+      const hasCausalInMap = new Map();
+      const hasCausalOutMap = new Map();
       for (const ev of g.evs.values()) {
         if (doneIds.has(ev.id)) continue;
         const du = deferUntil.get(ev.id);
@@ -2134,6 +2454,8 @@ async function callTool(name, a) {
           if (e.dir === 'b→a') return e.b === ev.id;
           return true;
         });
+        hasCausalInMap.set(ev.id, hasIn);
+        hasCausalOutMap.set(ev.id, hasOut);
         if (!hasIn) missingIn.push(ev);
         if (!hasOut) missingOut.push(ev);
       }
@@ -2143,35 +2465,156 @@ async function callTool(name, a) {
         const inIds = new Set(missingIn.map((e) => e.id));
         unexplained = [...missingIn, ...missingOut.filter((e) => !inIds.has(e.id))];
       } else unexplained = missingIn;
-      unexplained.sort((p, q) => q.importance - p.importance || p.degree - q.degree || p.id - q.id);
-      const pairKey = (x, z) => `${Math.min(x, z)}:${Math.max(x, z)}`;
-      const excludedPairs = new Set();
-      for (const rv of reviews) {
-        if (rv.candidate_id == null) continue;
-        if (rv.verdict === 'reject' || rv.verdict === 'link') excludedPairs.add(pairKey(rv.event_id, rv.candidate_id));
+
+      // 2026-12-02 出题器终稿（面向叙事链条/网络构建 + 结构化随机探针）：
+      // 1) 不信跨窗口主观 importance，只按文本/片段/锚点证据、半截因果链断头续接、历史被拒冷却、加权随机轮盘赌选拔；
+      // 2) 每个事件除 1~2 个高证据候选外，自动附带 1 个前后 0~5 天的 temporal_blind（跨话题时序盲盒，专抓“下雨→买伞”式词面无关真因果）；
+      // 3) 三席位：chain_extend(加权随机抽半截因果链断头，并附带已连上的那截链上下文) / strongest_evidence(加权随机抽强文本钩子) / wild_explore(破回声室·跨月低频真随机荒野席)。
+      const fastScored = [];
+      for (const ev of unexplained) {
+        const fastCauses = (focus === 'causes' || focus === 'auto') ? probeCandidates(g, ev, 'cause', excludedPairs, 3, { withFragKnn: false, includeBlind: false }) : [];
+        const fastEffects = (focus === 'effects' || focus === 'auto') ? probeCandidates(g, ev, 'effect', excludedPairs, 3, { withFragKnn: false, includeBlind: false }) : [];
+        const focusCands = focus === 'causes' ? fastCauses : focus === 'effects' ? fastEffects : [...fastCauses, ...fastEffects];
+        const bestFast = focusCands[0]?.score ?? 0;
+        const isChainEnd = focus === 'causes' ? !!hasCausalOutMap.get(ev.id)
+          : focus === 'effects' ? !!hasCausalInMap.get(ev.id)
+          : (!!hasCausalInMap.get(ev.id) !== !!hasCausalOutMap.get(ev.id));
+        const rej = rejectCntByEv.get(ev.id) || 0;
+        const rev = reviewCntByEv.get(ev.id) || 0;
+        const cooldown = 1 + 0.65 * rej + 0.2 * rev;
+        const month = String(ev.time_span_start || '').slice(0, 7) || 'unknown';
+        fastScored.push({ ev, bestFast, isChainEnd, rej, rev, cooldown, month, preScore: (bestFast + (isChainEnd ? 1.0 : 0) + (ev.anchors?.length ? 0.4 : 0)) / cooldown });
       }
-      const topEvents = unexplained.slice(0, 3);
+      // 挑选候选进入完整 probeCandidates（含局部 frag 向量 KNN + temporal_blind 时序盲盒）：
+      // 6 个高分链头 + 6 个高证据事件 + 8 个跨月份低频随机荒野事件（即使 bestFast===0 也能靠 0~5 天时序盲盒上桌！）
+      const shortlistIds = new Set();
+      const shortlist = [];
+      const addShort = (item) => {
+        if (!item || shortlistIds.has(item.ev.id)) return;
+        shortlistIds.add(item.ev.id);
+        shortlist.push(item);
+      };
+      const chainPool = [...fastScored].filter((i) => i.isChainEnd && i.bestFast > 0).sort((a, b) => b.preScore - a.preScore).slice(0, 12);
+      for (let k = 0; k < 6 && chainPool.length > 0; k++) {
+        const pick = weightedPickOne(chainPool, (x) => Math.pow(Math.max(0.1, x.preScore), 2));
+        addShort(pick);
+        chainPool.splice(chainPool.indexOf(pick), 1);
+      }
+      const evPool = [...fastScored].filter((i) => i.bestFast > 0 && !shortlistIds.has(i.ev.id)).sort((a, b) => (b.bestFast / b.cooldown) - (a.bestFast / a.cooldown)).slice(0, 14);
+      for (let k = 0; k < 6 && evPool.length > 0; k++) {
+        const pick = weightedPickOne(evPool, (x) => Math.pow(Math.max(0.1, x.bestFast / x.cooldown), 2));
+        addShort(pick);
+        evPool.splice(evPool.indexOf(pick), 1);
+      }
+      const wildCandidates = [...fastScored].filter((i) => !shortlistIds.has(i.ev.id));
+      for (let k = 0; k < 8 && wildCandidates.length > 0; k++) {
+        const pick = weightedPickOne(wildCandidates, (x) => 1 / Math.pow(1 + x.rev + x.rej, 2));
+        addShort(pick);
+        wildCandidates.splice(wildCandidates.indexOf(pick), 1);
+      }
+
+      // 对 shortlist 跑完整 probeCandidates（含局部 frag 向量 KNN + 0~5 天 temporal_blind 盲盒）
+      const richPool = [];
+      for (const item of shortlist) {
+        const causes = probeCandidates(g, item.ev, 'cause', excludedPairs, 3);
+        const effects = probeCandidates(g, item.ev, 'effect', excludedPairs, 3);
+        if (focus === 'causes' && causes.length === 0) continue;
+        if (focus === 'effects' && effects.length === 0) continue;
+        if (focus === 'auto' && causes.length === 0 && effects.length === 0) continue;
+        const primary = focus === 'causes' ? causes : focus === 'effects' ? effects : (causes.length >= effects.length ? causes : effects);
+        const bestScore = primary[0]?.score ?? 0;
+        const objScore = (bestScore + (item.isChainEnd ? 0.9 : 0)) / item.cooldown;
+        richPool.push({ ...item, causes, effects, bestScore, objScore });
+      }
+
+      // 三席位加权随机选出最终 3 题：
+      // 1) chain_extend（织链席：半截因果链断头）
+      // 2) strongest_evidence（强钩子席：局部 frag / 稀有锚点强咬合）
+      // 3) wild_explore（破回声室荒野席：优先不同月份、低审次，可仅持 temporal_blind 跨话题盲盒上桌）
+      const picked = [];
+      const pickedIds = new Set();
+      const pickedTitles = new Set();
+      const pickedMonths = new Set();
+      const take = (cand, slot) => {
+        if (!cand || pickedIds.has(cand.ev.id) || pickedTitles.has(cand.ev.title.trim())) return false;
+        pickedIds.add(cand.ev.id);
+        pickedTitles.add(cand.ev.title.trim());
+        pickedMonths.add(cand.month);
+        picked.push({ ...cand, slot });
+        return true;
+      };
+      const slot1Pool = richPool.filter((x) => x.isChainEnd);
+      take(weightedPickOne(slot1Pool, (x) => Math.pow(Math.max(0.1, x.objScore), 2)), 'chain_extend');
+
+      const slot2Pool = richPool.filter((x) => !pickedIds.has(x.ev.id) && !pickedTitles.has(x.ev.title.trim()));
+      take(weightedPickOne(slot2Pool, (x) => Math.pow(Math.max(0.1, x.bestScore / x.cooldown), 2)), 'strongest_evidence');
+
+      let slot3Pool = richPool.filter((x) => !pickedIds.has(x.ev.id) && !pickedTitles.has(x.ev.title.trim()) && !pickedMonths.has(x.month));
+      if (slot3Pool.length === 0) slot3Pool = richPool.filter((x) => !pickedIds.has(x.ev.id) && !pickedTitles.has(x.ev.title.trim()));
+      take(weightedPickOne(slot3Pool, (x) => 1 / Math.pow(1 + x.rev + x.rej, 2)), 'wild_explore');
+
+      for (const x of [...richPool].sort((a, b) => b.objScore - a.objScore)) {
+        if (picked.length >= 3) break;
+        take(x, 'fallback');
+      }
+
+      // 为织链席事件附上它目前已连上的半截因果链上下文（existing_chain_context），让澄看着已有链条去接下一环
+      const buildExistingChainCtx = (evId) => {
+        const cEdges = (g.byEvent.get(evId) ?? []).filter((e) => e.edge_type === 'causal');
+        if (cEdges.length === 0) return undefined;
+        return cEdges.slice(0, 4).map((e) => {
+          const otherId = e.a === evId ? e.b : e.a;
+          const other = g.evs.get(otherId);
+          const isIncoming = e.dir === 'a→b' ? e.b === evId : e.dir === 'b→a' ? e.a === evId : false;
+          const { reason } = edgeReasonOf(e.detail);
+          return {
+            role: isIncoming ? 'known_cause' : 'known_effect',
+            arrow: isIncoming ? `#${otherId} ──causal──> #${evId}` : `#${evId} ──causal──> #${otherId}`,
+            event_id: otherId,
+            title: other?.title ?? `#${otherId}`,
+            reason: reason ?? null,
+          };
+        });
+      };
+
       const presented = [];
-      for (const ev of topEvents) {
-        const causes = probeCandidates(g, ev, 'cause', excludedPairs, 2);
-        const effects = probeCandidates(g, ev, 'effect', excludedPairs, 2);
-        let causeList = causes.slice(0, 1);
-        let effectList = effects.slice(0, 1);
-        if (causeList.length === 0) effectList = effects.slice(0, 2);
-        if (effectList.length === 0) causeList = causes.slice(0, 2);
-        const toItem = (c) => ({ event_id: c.event.id, title: c.event.title, summary: c.event.summary ?? null, score: Math.round(c.score * 100) / 100, kind: c.kind, paths: c.paths, ...(c.evidence ? { evidence: c.evidence } : {}) });
+      const toItem = (c) => ({
+        event_id: c.event.id, title: c.event.title, time_span_start: c.event.time_span_start,
+        event_type: c.event.event_type, community_id: c.event.community_id, community_name: c.event.community_name ?? null,
+        summary: c.event.summary ?? null, score: Math.round(c.score * 100) / 100, hop: c.hop, kind: c.kind, paths: c.paths,
+        ...(c.evidence ? { evidence: c.evidence } : {}),
+      });
+      for (const p of picked) {
+        const { ev, causes, effects, slot, rej, rev } = p;
+        // 为 0 信息进场、回合受限(50)的夜巡给足双侧视野：每个中心事件同时给足上游候选(最多 3 个)与下游候选(最多 2~3 个)
+        const causeList = focus === 'effects' ? causes.slice(0, 2) : causes.slice(0, 3);
+        const effectList = focus === 'causes' ? effects.slice(0, 2) : effects.slice(0, 3);
+        const chainCtx = buildExistingChainCtx(ev.id);
         presented.push({
-          event_id: ev.id, title: ev.title, summary: ev.summary ?? null, event_type: ev.event_type, time_span_start: ev.time_span_start,
-          importance: ev.importance, degree: ev.degree, community_id: ev.community_id,
+          event_id: ev.id, title: ev.title, summary: ev.summary ?? null, event_type: ev.event_type,
+          time_span_start: ev.time_span_start, time_span_end: ev.time_span_end ?? null,
+          degree: ev.degree, community_id: ev.community_id, community_name: ev.community_name ?? null,
+          slot, review_stats: { past_reviews: rev, past_rejects: rej },
+          ...(chainCtx ? { existing_chain_context: chainCtx } : {}),
+          ...(rej >= 3 ? { hint: `该事件此前已否决 ${rej} 个候选——若它是独立源头事件(无需前因)，可直接判 done 结案` } : {}),
           candidate_causes: causeList.map(toItem),
           candidate_effects: effectList.map(toItem),
         });
       }
+      // 顺带从跨群远端候选(remote)前 8 对中加权随机抽 1 对附在顶层 remote_candidate，省去单独调用 probe(mode='remote') 的回合
+      let remoteBonus = null;
+      try {
+        const rem = remoteCausalCandidates({ limit: 8 });
+        if (rem?.candidates?.length) {
+          remoteBonus = weightedPickOne(rem.candidates, (c) => Math.pow(Math.max(0.1, c.score), 2));
+        }
+      } catch {}
       return {
         ok: true, focus,
         queue_sizes: { causes: missingIn.length, effects: missingOut.length },
         unexplained_count: unexplained.length, presented_count: presented.length, items: presented,
-        note: 'judge: link {event_id, candidate_id, reason} / reject {event_id, candidate_id} / done {event_id} / defer {event_id, defer_days}, 或 verdicts:[...] 批量判。focus: causes=无因(默认) / effects=无果死胡同 / auto=并集。',
+        ...(remoteBonus ? { remote_candidate: remoteBonus } : {}),
+        note: '高密度叙事织网端菜(专为 0 上下文、限 50 回合夜巡设计)：3 个中心事件均带章节名(community_name)、已连因果上下文(existing_chain_context)、上下游双侧候选(含 promotion / frag_bridge / two_hop / community / 0~5天跨话题时序盲盒 temporal_blind)，另附 1 对跨群远端草蛇灰线(remote_candidate)。一次浏览即可用 verdicts:[...] 批量判读多条。',
       };
     }
     // ── 判定: 批量 verdicts(一次事务) 或单条(兼容旧参数) ──
@@ -2181,22 +2624,37 @@ async function callTool(name, a) {
       if (a.verdicts.length > 50) return { ok: false, error: '一次最多判 50 条' };
       const results = [];
       const counts = { link: 0, reject: 0, done: 0, defer: 0, failed: 0 };
-      DB.exec('BEGIN');
+      DB.exec('BEGIN IMMEDIATE');
       try {
         for (const item of a.verdicts) {
           const r = (item && typeof item === 'object') ? applyOneVerdict(item, a.decided_by) : { ok: false, error: 'verdicts[] 元素必须是对象' };
           results.push(r);
-          if (r.ok) counts[r.verdict]++;
-          else counts.failed++;
+          if (!r.ok) {
+            counts.failed++;
+            throw new Error(`第 ${results.length} 条判定失败：${r.error || 'unknown error'}`);
+          }
+          counts[r.verdict]++;
         }
         DB.exec('COMMIT');
       } catch (e) {
         DB.exec('ROLLBACK');
-        return { ok: false, error: `批量判定失败(已全部回滚): ${e.message}` };
+        return { ok: false, rolled_back: true, counts, results, error: `批量判定失败(已全部回滚): ${e.message}` };
       }
       return { ok: counts.failed === 0, counts, results, note: '批量判定完成; link 各项带 echo(新边两侧一跳因果邻域)——看看判定让链长成了什么样' };
     }
-    return applyOneVerdict(a);
+    DB.exec('BEGIN IMMEDIATE');
+    try {
+      const result = applyOneVerdict(a);
+      if (!result.ok) {
+        DB.exec('ROLLBACK');
+        return result;
+      }
+      DB.exec('COMMIT');
+      return result;
+    } catch (e) {
+      DB.exec('ROLLBACK');
+      return { ok: false, rolled_back: true, error: `判定失败(已回滚): ${e.message}` };
+    }
   }
   if (name === 'archive_causal_chain') {
     const eventId = Number(a.event_id);
@@ -2206,6 +2664,21 @@ async function callTool(name, a) {
     const g = loadProbeGraph();
     const start = g.evs.get(eventId);
     if (!start) return { ok: false, error: `event ${eventId} not found` };
+    // 计算每个节点在给定方向上的因果出度（用于主线选择时优先走能继续延伸的脉络，避免选一步死胡同）
+    const causalContCount = (nodeId, mode, visited) => {
+      let c = 0;
+      for (const e of g.byEvent.get(nodeId) ?? []) {
+        if (e.edge_type !== 'causal') continue;
+        const nx = e.a === nodeId ? e.b : e.a;
+        if (visited.has(nx)) continue;
+        const goes = e.dir === 'a→b' ? (e.b === nodeId ? 'up' : 'down')
+          : e.dir === 'b→a' ? (e.a === nodeId ? 'up' : 'down') : 'both';
+        if (mode === 'upstream' && goes === 'down') continue;
+        if (mode === 'downstream' && goes === 'up') continue;
+        c++;
+      }
+      return c;
+    };
     const walk = (mode) => {
       const steps = [];
       const visited = new Set([start.id]);
@@ -2224,10 +2697,14 @@ async function callTool(name, a) {
           if (mode === 'downstream' && goes === 'up') continue;
           const x = g.evs.get(xId);
           if (!x) continue;
-          nexts.push({ ev: x, edge: e, ...edgeReasonOf(e.detail) });
+          const directedBonus = e.dir !== 'mutual' ? 1 : 0;
+          const contBonus = Math.min(causalContCount(x.id, mode, visited), 3);
+          nexts.push({ ev: x, edge: e, directedBonus, contBonus, ...edgeReasonOf(e.detail) });
         }
         if (nexts.length === 0) { deadEnd = true; break; }
         nexts.sort((p, q) => {
+          if (q.directedBonus !== p.directedBonus) return q.directedBonus - p.directedBonus;
+          if (q.contBonus !== p.contBonus) return q.contBonus - p.contBonus;
           const wp = q.edge.weight - p.edge.weight;
           if (wp !== 0) return wp;
           const dt = (tsMs(p.ev.time_span_start) ?? Infinity) - curT;
@@ -2236,20 +2713,29 @@ async function callTool(name, a) {
         });
         const main = nexts[0];
         steps.push({
-          event_id: main.ev.id, title: main.ev.title, summary: main.ev.summary ?? null,
+          event_id: main.ev.id, title: main.ev.title, time_span_start: main.ev.time_span_start, summary: main.ev.summary ?? null,
           via: `${main.edge.edge_type}(${main.edge.dir === 'mutual' ? '双向' : main.edge.dir})`,
           reason: main.reason ?? main.name ?? null,
-          branches: nexts.slice(1).map((b) => ({ event_id: b.ev.id, title: b.ev.title, summary: b.ev.summary ?? null, reason: b.reason ?? b.name ?? null })),
+          branches: nexts.slice(1).map((b) => ({ event_id: b.ev.id, title: b.ev.title, time_span_start: b.ev.time_span_start, summary: b.ev.summary ?? null, reason: b.reason ?? b.name ?? null })),
         });
         visited.add(main.ev.id);
         cur = main.ev;
       }
       return { steps, dead_end: deadEnd, ended_at: { event_id: cur.id, title: cur.title } };
     };
-    const out = { ok: true, start: { event_id: start.id, title: start.title, summary: start.summary ?? null } };
+    const out = { ok: true, start: { event_id: start.id, title: start.title, time_span_start: start.time_span_start, summary: start.summary ?? null } };
     if (dir === 'upstream' || dir === 'both') out.upstream = walk('upstream');
     if (dir === 'downstream' || dir === 'both') out.downstream = walk('downstream');
-    out.note = '每层只展开权重最高的那条因果边, 分支在 branches 里(想深挖就对那个事件再走一次)。';
+    // 组装顺时叙事脊椎 (narrative_arc): 从最远上游源头 → 起点 → 最远下游结果，一眼读出完整故事脉络
+    const upSteps = (out.upstream?.steps ?? []).slice().reverse();
+    const downSteps = out.downstream?.steps ?? [];
+    const arcNodes = [
+      ...upSteps.map((s) => ({ role: 'upstream', event_id: s.event_id, time: s.time_span_start, title: s.title, leads_via: s.reason })),
+      { role: 'center', event_id: start.id, time: start.time_span_start, title: start.title },
+      ...downSteps.map((s) => ({ role: 'downstream', caused_by_reason: s.reason, event_id: s.event_id, time: s.time_span_start, title: s.title })),
+    ];
+    out.narrative_arc = arcNodes;
+    out.note = 'narrative_arc 为按时间顺排的完整因果叙事脊椎(源头→中心→后果)；每层优先走方向明确且可继续延伸的主干，旁支保留在 branches。';
     return out;
   }
   return { ok: false, error: `unknown tool: ${name}` };
