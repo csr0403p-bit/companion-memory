@@ -61,16 +61,19 @@ rebuild 时片段两两算余弦，取每个事件对的最大值：
 - **手动判定**：白天，人或 ta 用反思工具走循环——`causal_probe` 出题、`causal_review` 判定
 - **夜间反思**：每晚定时唤醒 ta（[agent-cli](../agent-cli) 的 night.js），ta 自主整理——出题、查证、判定，`decided_by='agent-night'` 全程留痕
 
-出题（probe）分四层候选，从近到远：
+出题（probe）的候选从五条互补的通道产生——不是排序竞争，高证据通道之外固定保留随机探索席位：
 
-| 层 | 找什么 |
+| 通道（kind） | 找什么 |
 |---|---|
-| hop1 提升 | 已有语义/时段边 + 时间先后符合——该提升为因果的现成线索（附语义分数+命中片段证据） |
-| hop2 两跳链 | X 与 W 语义相近、W 是 Y 的**已确认**因果——X 可能是更深的上游/下游 |
-| hop3 同群弱线索 | 同一个故事群却毫无边的两个事件 |
-| hop4 远端走廊 | **跨故事群、无任何边、间隔 7-90 天**的"时序走廊"里的远端对——前三种都够不着的结构洞 |
+| promotion | 已有语义/时段边 + 时间先后符合——该提升为因果的现成线索（附语义分数+命中片段证据） |
+| frag_bridge | **局部段落咬合**：两件事整体不相似，但各有一段在说相关的事（片段余弦 ≥ 0.60，或共享全库稀有锚点——书名/引号短语/规则编号/专名）。专抓"一件事里埋的伏笔、几周后另一件事里的兑现" |
+| two_hop | X 与 W 有语义边或锚点咬合、W 是 Y 的**已确认**因果——X 可能是更深的上游/下游 |
+| community | 同一个故事群、时间先后相符却无直接边的章节上下文线索 |
+| temporal_blind | **时序盲盒**：从前后 0-5 天内完全不看词面相似、按时间邻近加权随机抽的邻近事件——专抓"下雨→买伞"这类语义上很远、生活里强相关的跨话题因果 |
 
-判定（review）四种：`link`（确认因果，建边，reason 必写——理由本身就是留痕）；`reject`（否决，**这对事件永不再出题**）；`done`（此事已解释清楚，退出队列）；`defer`（说不准，N 天后重新入队）。每条判定记进 `causal_reviews` 表（谁、为什么、何时），白天随时可回滚。判错的代价不是"错误记忆"，而是删一条边重判。
+远端（mode=remote）不再是"无边即配"：只出**跨故事群、时序走廊内（默认 7-90 天）、且共享稀有锚点或亚阈值语义相似（余弦 ≥ 0.58）**的有据对——纯结构位配对的盲筛已移除。
+
+判定（review）五种：`link`（确认因果，建边，reason 必写——理由本身就是留痕；同日事件默认 candidate→event 方向，可用 direction 覆盖）；`reject`（否决，**这对事件永不再出题**）；`done`（此事已解释清楚，退出队列）；`defer`（说不准，N 天后重新入队）；`reopen`（解锁误判的 done/defer/reject，重回队列）。判定留痕双表：`causal_reviews` 存全量历史，`causal_review_state` 存每个事件/对的**当前结论**（启动时按历史回放重建，pair 级新判定自动重新打开事件级结论）。判错的代价不是"错误记忆"，而是 unlink 解边（自动清对应状态）或 reopen 重判；批量判定任一条失败整体回滚。
 
 ```text
 反思循环（白天手动 / 夜间定时，走同一套反思工具）：
@@ -79,7 +82,7 @@ rebuild 时片段两两算余弦，取每个事件对的最大值：
      │                                                       │
 ┌────▼─────┐  候选 + 证据   ┌──────────┐   reason 必写  ┌─────┴─────┐
 │ probe 出题 │ ────────────→ │  ta 判读  │ ────────────→ │ link 建边  │
-│ hop1~4    │               │ 查证·判断 │               │ reject 否决│
+│ 五池候选  │               │ 查证·判断 │               │ reject 否决│
 └────┬─────┘               └──────────┘               │ defer 缓判 │
      │                                                │ done  结案 │
      │  reject 的对子永不再出题                          └───────────┘
@@ -183,11 +186,11 @@ curl -H "Authorization: Bearer <adminToken>" http://127.0.0.1:3012/archive/stats
 | `summary` | 凝练叙事，建议 1-3 个自然段、每段一个主题（影响段落级语义匹配质量——frag 切片就切在这里） |
 | `time_span_start/end` | 时间跨（YYYY-MM-DD 或 YYYY-MM）；瞬间事件终点留空 |
 | `event_type` | `moment`（瞬间）/ `period`（时期）/ `milestone`（里程碑）/ `ritual`（仪式） |
-| `themes` / `importance` | 主题标签（纯展示）/ 重要度（反思出题排序用） |
+| `themes` / `importance` | 主题标签（纯展示）/ 重要度（纯展示——反思出题排序**不依赖**它，改用文本证据强度、因果链断头与历史判定冷却） |
 
 ### 反思循环速查
 
-评分 = 边权 + 0.8×时间邻近 + 0.5×同社区；`present` 模式只端菜不判定（focus 可选无因事件 / 无果死胡同 / 并集）；批量判定走 `verdicts`（单事务，异常整体回滚）；`link` 返回 **echo**——新边两侧一跳因果邻域，看这条判定让链长成了什么样。
+`present` 端菜不按 importance 排，走**三席位加权随机**：`chain_extend`（半截因果链断头，附 existing_chain_context 便于顺链续接）、`strongest_evidence`（片段/锚点最强咬合）、`wild_explore`（低频时期探索，破语义回声室）——被拒越多的事件自动冷却让位，低审次事件有轮转机会。每个事件同时端出上游 3 个 + 下游 2~3 个候选（含一个 temporal_blind 时序盲盒），顶层另附一对跨群远端；连调两次端出的题不同（有结构的随机性）。批量判定走 `verdicts`（任一条失败整体回滚）；`link` 返回 **echo**——新边两侧一跳因果邻域，看这条判定让链长成了什么样。
 
 ### 人格档案卡（profile）
 
@@ -268,7 +271,7 @@ REST 侧等价物：`POST /archive/associate`、`GET /archive/events/1/path/3`�
 ### 教程 3：因果反思循环
 
 ```bash
-# ① 出题：给事件 3 找候选原因/结果（四层候选，hop1 带证据段落）
+# ① 出题：给事件 3 找候选原因/结果（五通道候选：promotion/frag_bridge/two_hop/community + temporal_blind 时序盲盒，promotion 带证据段落）
 mc archive_causal_probe '{"event_id":3,"mode":"both","detail":true}'
 
 # ② 判定：确认"跑步 → 睡眠变好"的因果（reason 必写，是留痕也是未来回看的依据）
@@ -278,16 +281,19 @@ mc archive_causal_review '{"present":false,"event_id":3,"candidate_id":1,"verdic
 # ③ 不确定就缓一缓：defer 14 天后重新入队
 mc archive_causal_review '{"present":false,"event_id":3,"candidate_id":2,"verdict":"defer","reason":"证据不足","defer_days":14}'
 
-# ④ 端菜模式：看下一批最值得反思的事件（focus=effects 专看"无果死胡同"）
+# ④ 端菜模式：一次端 3 个事件、上下游双侧候选、已连因果上下文，另附一对跨群远端（连调两次题不同——加权随机抽样）
 mc archive_causal_review '{"present":true,"focus":"auto"}'
 
-# ⑤ 远端模式：跨故事群、无任何边、间隔 7-90 天的结构洞候选对（无需 event_id）
+# ⑤ 远端模式：跨故事群、时序走廊内、共享稀有锚点或亚阈值语义相似的远端对（无需 event_id）
 mc archive_causal_probe '{"mode":"remote"}'
 
-# ⑥ 判定错了？白天回滚（边的判定记录仍在，全程可审计）
+# ⑥ 判定错了？白天回滚（判定历史仍在，link 状态自动清除，全程可审计）
 mc archive_event_unlink '{"event_a":1,"event_b":3,"edge_type":"causal"}'
 
-# ⑦ 走一遍因果主线
+# ⑦ 误判了 done/reject？reopen 解锁，重回待审队列
+mc archive_causal_review '{"present":false,"event_id":3,"verdict":"reopen"}'
+
+# ⑧ 走一遍因果主线（narrative_arc = 从最早源头到最晚后果的顺时叙事脊椎）
 mc archive_causal_chain '{"event_id":1}'
 ```
 
@@ -327,7 +333,7 @@ mc archive_causal_chain '{"event_id":1}'
 |---|---|---|
 | 事件 | events | `POST /archive/events/create` / `GET /events` / `PATCH /events/:id` / `DELETE /events/:id` |
 | 事件网络 | event_edges / event_communities | `POST /events/rebuild-network` 重算；`POST/DELETE /events/link` 手动边；`GET /communities`、`PATCH /communities/:id` 改名 |
-| 反思判定 | causal_reviews | MCP probe/review；回滚用 `archive_event_unlink` |
+| 反思判定 | causal_reviews（全量历史）/ causal_review_state（当前结论） | MCP probe/review；回滚用 `archive_event_unlink`（自动清对应状态）或 `reopen` |
 | 人格档案卡 | profile | `GET /archive/profile?mode=assembled`；`PUT/PATCH /archive/profile/:title或:id`；MCP `archive_profile_read` / `archive_profile_edit` |
 | 晨报 | night_reports / night_switch | `GET /archive/night-reports`；`GET/POST /archive/night` 切开关 |
 
@@ -397,5 +403,6 @@ embedding 服务同理参考 `embed-local/embed-server.service`；API 代理版�
 ### 已知边界
 
 - 反思三工具（probe/review/chain）只有 MCP 通道，无 REST
+- `present` 端菜含加权随机抽样（含 temporal_blind 时序盲盒）——同一队列连调两次端出的题不同，这是设计行为（防语义回声室与高频题霸榜）
 - `rebuild-network` 是 CPU 密集操作（全量重 embed 时数十分钟级）；重建前自动备份边表到 `event_edges_backup`，失败可用 `POST /events/restore-network` 回滚
 - 社区重聚类未单独 MCP 化，随 rebuild 一起跑；viz 页面可单独触发
